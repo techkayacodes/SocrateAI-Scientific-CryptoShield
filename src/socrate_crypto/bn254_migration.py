@@ -1,9 +1,10 @@
 """Wave 2 — BN254 (alt_bn128) -> EIP-2537 BLS12-381 / Hash-Based STARK Migration Engine (Hardened).
 
-Addresses the #1 highest-risk deployed cryptographic primitive (Score 89.3, CRITICAL):
-- Botrel ePrint 2026/2831 (PEER_REVIEWED): BN254 STNFS at 2^95.4 scalar ops (vs BLS12-381 2^120.4).
+Addresses the highest-ranked curve of the risk engine (MODEL_OUTPUT, hand-weighted):
+- Botrel ePrint 2026/2831 (PREPRINT, unverifiable from public sources at time of review): BN254 STNFS
+  at 2^95.4 scalar ops (vs BLS12-381 2^120.4).
 - Ethereum EIP-2537 (OFFICIAL_POLICY, live since Pectra May 7, 2025): BLS12-381 precompiles 0x0b..0x11.
-- NSA PP-26-4956 (OFFICIAL_POLICY, Dec 2, 2026): Flags all pairing-friendly curves; STARK/hash exit
+- NSA PP-26-4956 (EXTERNAL_CLAIM_UNVERIFIED, dated Dec 2, 2026 here): Flags all pairing-friendly curves; STARK/hash exit
   is required for long-term post-quantum & AI-math independence.
 
 Provides:
@@ -271,9 +272,9 @@ def compare_bn254_migration_targets(pairing_pairs: int = 4, msm_points: int = 8)
 
     return {
         "epistemic_basis": {
-            "stnfs_ledgers": "PEER_REVIEWED (Botrel ePrint 2026/2831)",
+            "stnfs_ledgers": "PREPRINT (Botrel ePrint 2026/2831)",
             "evm_gas_formulas": "OFFICIAL_POLICY (Ethereum EIP-1108 & EIP-2537 Pectra)",
-            "pairing_flag": "OFFICIAL_POLICY (NSA PP-26-4956 Dec 2, 2026)",
+            "pairing_flag": "EXTERNAL_CLAIM_UNVERIFIED (NSA PP-26-4956 Dec 2, 2026)",
         },
         "parameters": {"pairing_pairs": k_pair, "msm_points": k_msm},
         "targets": {
@@ -989,7 +990,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                                 "location": f"{rel}:{lineno}",
                                 "matched_token": snippet,
                                 "summary": "Direct Ethereum BN254 ecPairing precompile (0x08) invocation detected.",
-                                "epistemic_tier": "PEER_REVIEWED",
+                                "epistemic_tier": "PREPRINT",
                                 "remediation": (
                                     "Wrap bridge/pool with BN254TimelockGuard (rolling 24h cap + 48h delay) "
                                     "and migrate verifier to EIP-2537 BLS12-381 (0x0b-0x11) or hash-based STARK."
@@ -1008,7 +1009,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                                 "location": f"{rel}:{lineno}",
                                 "matched_token": snippet,
                                 "summary": "Direct Ethereum BN254 ecAdd (0x06) or ecMul (0x07) precompile invocation detected.",
-                                "epistemic_tier": "PEER_REVIEWED",
+                                "epistemic_tier": "PREPRINT",
                                 "remediation": (
                                     "Wrap bridge/pool with BN254TimelockGuard (rolling 24h cap + 48h delay) "
                                     "and migrate verifier to EIP-2537 BLS12-381 (0x0b-0x11) or hash-based STARK."
@@ -1060,7 +1061,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                                 "location": f"{rel}:{lineno}",
                                 "matched_token": snippet,
                                 "summary": "Direct Vyper BN254 ecPairing precompile (0x08) raw_call detected.",
-                                "epistemic_tier": "PEER_REVIEWED",
+                                "epistemic_tier": "PREPRINT",
                                 "remediation": (
                                     "Wrap bridge/pool with BN254TimelockGuard (rolling 24h cap + 48h delay) "
                                     "and migrate verifier to EIP-2537 BLS12-381 (0x0b-0x11) or hash-based STARK."
@@ -1078,7 +1079,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                                 "location": f"{rel}:{lineno}",
                                 "matched_token": snippet,
                                 "summary": "Direct Vyper BN254 ecAdd (0x06) or ecMul (0x07) precompile raw_call detected.",
-                                "epistemic_tier": "PEER_REVIEWED",
+                                "epistemic_tier": "PREPRINT",
                                 "remediation": (
                                     "Wrap bridge/pool with BN254TimelockGuard (rolling 24h cap + 48h delay) "
                                     "and migrate verifier to EIP-2537 BLS12-381 (0x0b-0x11) or hash-based STARK."
@@ -1104,7 +1105,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                                 "location": f"{rel}:{lineno}",
                                 "matched_token": snippet,
                                 "summary": "Vyper BN254 ecPairing precompile (0x08) address conversion detected.",
-                                "epistemic_tier": "PEER_REVIEWED",
+                                "epistemic_tier": "PREPRINT",
                                 "remediation": (
                                     "Wrap bridge/pool with BN254TimelockGuard (rolling 24h cap + 48h delay) "
                                     "and migrate verifier to EIP-2537 BLS12-381 (0x0b-0x11) or hash-based STARK."
@@ -1122,7 +1123,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                                 "location": f"{rel}:{lineno}",
                                 "matched_token": snippet,
                                 "summary": "Vyper BN254 ecAdd (0x06) or ecMul (0x07) precompile address conversion detected.",
-                                "epistemic_tier": "PEER_REVIEWED",
+                                "epistemic_tier": "PREPRINT",
                                 "remediation": (
                                     "Wrap bridge/pool with BN254TimelockGuard (rolling 24h cap + 48h delay) "
                                     "and migrate verifier to EIP-2537 BLS12-381 (0x0b-0x11) or hash-based STARK."
@@ -1163,7 +1164,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                             "location": f"{rel}:{lineno}",
                             "matched_token": token,
                             "summary": summary,
-                            "epistemic_tier": "PEER_REVIEWED",
+                            "epistemic_tier": "PREPRINT",
                             "remediation": (
                                 "Wrap bridge/pool with BN254TimelockGuard (rolling 24h cap + 48h delay) "
                                 "and migrate verifier to EIP-2537 BLS12-381 (0x0b-0x11) or hash-based STARK."
@@ -1186,7 +1187,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                             "location": f"{rel}:{lineno}",
                             "matched_token": "pragma circom (default BN254 prime)",
                             "summary": "Circom circuit defaults to BN254 prime unless explicitly compiled with `--prime bls12381` or migrated to STARK.",
-                            "epistemic_tier": "PEER_REVIEWED",
+                            "epistemic_tier": "PREPRINT",
                             "remediation": "Recompile with `circom <circuit.circom> --prime bls12381` (EIP-2537) or migrate to hash-based STARK/FRI.",
                         }
                     )
@@ -1204,7 +1205,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                             "location": f"{rel}:{lineno}",
                             "matched_token": "noir-nargo-bn254",
                             "summary": "Noir (`.nr`) circuit defaults to BN254 scalar field with Barretenberg UltraHonk/UltraPlonk unless migrated to a BLS12-381 or hash-based STARK backend.",
-                            "epistemic_tier": "PEER_REVIEWED",
+                            "epistemic_tier": "PREPRINT",
                             "remediation": "Migrate prover backend off BN254 Barretenberg onto a hash-based STARK/FRI backend (Plonky3/SP1/RISC0 without BN254 SNARK wrap) or EIP-2537 BLS12-381.",
                         }
                     )
@@ -1222,7 +1223,7 @@ def audit_bn254_directory(target_dir: Path) -> Dict[str, Any]:
                             "location": f"{rel}:{lineno}",
                             "matched_token": "noir-nargo-bn254",
                             "summary": "Noir `Nargo.toml` package defaults to BN254 Barretenberg backend.",
-                            "epistemic_tier": "PEER_REVIEWED",
+                            "epistemic_tier": "PREPRINT",
                             "remediation": "Audit proving backend & on-chain verifier; avoid BN254 UltraHonk/UltraPlonk verifiers and migrate to EIP-2537 BLS12-381 or hash-based STARK.",
                         }
                     )
@@ -1384,9 +1385,9 @@ def build_stark_migration_checklist() -> Dict[str, Any]:
     return {
         "schema": "socrateai.bn254_migration_checklist/v2",
         "epistemic_classification": {
-            "bn254_risk": "PEER_REVIEWED (Botrel ePrint 2026/2831: 2^95.4 scalar ops)",
+            "bn254_risk": "PREPRINT (Botrel ePrint 2026/2831: 2^95.4 scalar ops)",
             "eip2537_status": "OFFICIAL_POLICY (Ethereum Pectra Final, live May 7, 2025)",
-            "pp26_4956": "OFFICIAL_POLICY (NSA PP-26-4956 Dec 2, 2026 flags all pairing curves)",
+            "pp26_4956": "EXTERNAL_CLAIM_UNVERIFIED (NSA PP-26-4956 Dec 2, 2026 flags all pairing curves)",
         },
         "phases": [
             {
