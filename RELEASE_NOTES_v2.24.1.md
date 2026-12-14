@@ -1,6 +1,6 @@
-# SocrateAI Scientific CryptoShield `v2.0.2` — Release Notes
+# SocrateAI Scientific CryptoShield `v2.24.1` — Release Notes
 
-**Release Tag:** `v2.0.2` (maintenance release; supersedes `v2.0.1`)
+**Release Tag:** `v2.24.1` (maintenance release on top of `v2.24.0-planb-wave-b4-oidc-keycloak-dex-argocd-flux`). The package version was `2.0.0` in `pyproject.toml` through all v2.x tags; it now matches the release line, so pip metadata, SBOMs and CBOMs report the real version.
 **License:** MIT
 
 This is a CI, portability and packaging release. It changes no cryptographic policy, no Lean

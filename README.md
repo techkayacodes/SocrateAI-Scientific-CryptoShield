@@ -7,7 +7,7 @@
 [![Lean 4.36.0](https://img.shields.io/badge/Lean_4.36.0_(pinned)-5_Constructive_Proofs_(0_sorry)-brightgreen.svg)](#5-five-constructive-lean-4360-formal-proofs-0-sorryax-0-classicalchoice)
 [![Rust Zero-Unsafe](https://img.shields.io/badge/Rust-no__std_%7C_0_unsafe-orange.svg)](#6-live-real-world-validation-local-host--low-cost-gcp-e2-micro-spot-vm)
 [![Leak-Shield Gate](https://img.shields.io/badge/10--Scenario_Leak_Gate-10%2F10_(checked_in_CI)-success.svg)](#3b-10-scenario-adversarial-leak-resilience-shield-v160-leak-shield)
-[![Release](https://img.shields.io/badge/Release-v2.0.2-blueviolet.svg)](RELEASE_NOTES_v2.0.2.md)
+[![Release](https://img.shields.io/badge/Release-v2.24.1-blueviolet.svg)](RELEASE_NOTES_v2.24.1.md)
 
 > **What the CI badge covers:** every push/PR re-runs the Lean 4 proof check (toolchain pinned in [`lean-toolchain`](lean-toolchain)), the Python/Lean/Rust test suite, `cargo test`, the local firewall validation, the 10-scenario leak gate, the signed threat-feed check and the Mini-CIRG gate ([workflow](.github/workflows/cryptoshield-ci.yml)). Figures labelled *one-off measurement* below (e.g. the GCP Spot VM results) were recorded once and are **not** re-measured by CI.
 [![Red-Alert Review](https://img.shields.io/badge/Community-Call_to_Reproduce_%26_Red--Alert_Review-red.svg)](#8-call-to-community-reproduce-improve--red-alert-team-review)

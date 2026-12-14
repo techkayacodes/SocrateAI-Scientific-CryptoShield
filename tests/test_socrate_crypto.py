@@ -3802,12 +3802,12 @@ class TestV2ReleaseDockerCloudAndTrustDocs(unittest.TestCase):
     """Verify v2.0.0 release metadata, hardened Docker/Cloud quickstart, and Red-Alert community docs."""
 
     def test_v2_release_packaging_docker_hardening_and_cloud_quickstart(self) -> None:
-        # 1. Canonical MIT LICENSE + pyproject.toml at 2.0.2 + Rust crates MIT + community trust docs
+        # 1. Canonical MIT LICENSE + pyproject.toml at 2.24.1 + Rust crates MIT + community trust docs
         lic_txt = (ROOT / "LICENSE").read_text(encoding="utf-8")
         self.assertIn("MIT License", lic_txt)
         self.assertIn("Permission is hereby granted, free of charge", lic_txt)
         pyproject_txt = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "2.0.2"', pyproject_txt)
+        self.assertIn('version = "2.24.1"', pyproject_txt)
         # numpy is an optional extra, never a hard runtime dependency
         self.assertIn('sim = ["numpy>=1.24"]', pyproject_txt)
         self.assertIn("dependencies = []", pyproject_txt)
