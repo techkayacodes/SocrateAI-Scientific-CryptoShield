@@ -194,5 +194,42 @@ class TestPlannerEndToEnd(unittest.TestCase):
             self.assertEqual(plan["version"], "1.3.0-planner-recommendations")
 
 
+class TestRulesMergedFromV224(unittest.TestCase):
+    """Upstream v2.24.0 hardening kept on top of the non-lockout rules (rebase of this change set)."""
+
+    def test_sha1_kex_dropped_when_a_fallback_remains(self) -> None:
+        self.assertEqual(
+            rw("KexAlgorithms diffie-hellman-group14-sha1,curve25519-sha256\n"),
+            "KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256\n",
+        )
+
+    def test_sha1_kex_kept_when_it_is_the_only_classical_entry(self) -> None:
+        # Removing it would leave only hybrid names that an OpenSSH < 9.9 sshd may refuse.
+        self.assertIn("diffie-hellman-group1-sha1", rw("KexAlgorithms diffie-hellman-group1-sha1\n"))
+
+    def test_strongswan_dh_alias_becomes_modp3072_not_dh15(self) -> None:
+        self.assertEqual(rw("esp_proposals = aes256gcm16-dh22\n"), "esp_proposals = aes256gcm16-modp3072\n")
+
+    def test_repeated_targets_are_deduplicated_within_a_proposal(self) -> None:
+        self.assertEqual(rw("proposals = aes256gcm16-prfsha384-modp1024-modp2048\n"),
+                         "proposals = aes256gcm16-prfsha384-modp3072\n")
+        self.assertEqual(rw("ike=aes_gcm_c256-sha2_384;dh14;dh22\n"), "ike=aes_gcm_c256-sha2_384;dh15\n")
+        # separate proposals are not merged
+        self.assertEqual(rw("ike=aes256-sha2;modp2048,aes128-sha1;dh14\n"), "ike=aes256-sha2;modp3072,aes128-sha1;dh15\n")
+
+    def test_phase2alg_is_covered_and_p256_left_alone(self) -> None:
+        self.assertEqual(rw("phase2alg=aes_gcm_c256-null;modp2048\n"), "phase2alg=aes_gcm_c256-null;modp3072\n")
+        self.assertEqual(rw("phase2alg=aes_gcm_c256-null;dh19\n"), "phase2alg=aes_gcm_c256-null;dh19\n")
+
+    def test_ppk_is_staged_never_forced(self) -> None:
+        self.assertEqual(rw("    ppk=no\n"), "    ppk=permit\n")
+        self.assertEqual(rw("    ppk=permit\n"), "    ppk=permit\n")
+        self.assertEqual(rw("    ppk_required = no\n"), "    ppk_required = no\n")
+
+    def test_ssh_ciphers_and_macs_hardening_kept(self) -> None:
+        out = _rewrite_config_line_safely("Ciphers aes128-ctr,aes256-gcm@openssh.com\n", is_ssh_file=True)[0]
+        self.assertEqual(out, "Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com\n")
+
+
 if __name__ == "__main__":
     unittest.main()

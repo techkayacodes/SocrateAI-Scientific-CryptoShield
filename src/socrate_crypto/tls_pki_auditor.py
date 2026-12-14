@@ -108,7 +108,7 @@ CONFIG_AUDIT_RULES: Sequence[Tuple[str, str, str, str, str, str]] = (
         "crypto-deprecated-dh-ike",
         "HIGH",
         "NSA PP-26-4956 Action 2 / RFC 8784",
-        r"(?:\b(?:modp(?:768|1024|1536|2048)|modp1024s160|modp2048s(?:224|256)|ffdhe2048|ecp(?:192|224)|dh_group_(?:1|2|5|14|2[234])|diffie-hellman-group(?:1|2|5|14)-sha\d+|diffie-hellman-group-exchange-sha(?:1|256)|ssh-dss|ssh-rsa)\b|\bkeyexchange\s*=\s*ikev1\b|\bikev2\s*=\s*(?:no|never|permit|propose)\b|\bppk\s*=\s*(?:no|never|permit)\b|\bppk_required\s*=\s*(?:no|false|0)\b)",
+        r"(?:\b(?:modp(?:768|1024|1536|2048)|modp1024s160|modp2048s(?:224|256)|ffdhe2048|ecp(?:192|224)|dh_group_(?:1|2|5|14|2[234])|diffie-hellman-group(?:1|2|5|14)-sha\d+|diffie-hellman-group-exchange-sha(?:1|256)|ssh-dss|ssh-rsa)\b|\bkeyexchange\s*=\s*ikev1\b|\bikev2\s*=\s*(?:no|never|permit|propose)\b|\bppk\s*=\s*(?:no|never)\b|\bppk_required\s*=\s*(?:no|false|0)\b)",
         "Deprecated Diffie-Hellman / IKE group (incl. IKEv1, RFC 5114 groups 22-24, weak/disabled RFC 8784 PPK) or legacy SSH RSA/DSA/DH-GEX algorithm detected.",
         "Disable IKEv1 & deprecated DH/IKE/SSH algorithms; enforce IKEv2 ECP-384 (dh20) + mandatory RFC 8784 PPK, or OpenSSH mlkem768x25519-sha256 + ecdsa-sha2-nistp384.",
     ),

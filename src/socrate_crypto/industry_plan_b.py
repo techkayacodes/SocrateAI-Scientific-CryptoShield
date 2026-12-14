@@ -7199,11 +7199,11 @@ _NGINX_ECDH_RE = re.compile(r"^(\s*ssl_ecdh_curve\s+)([^;]+)(;.*)$", re.IGNORECA
 _APACHE_SSL_PROTO_RE = re.compile(r"^(\s*SSLProtocol\s+)(.+)$", re.IGNORECASE)
 _HAPROXY_BIND_OPT_RE = re.compile(r"^(\s*ssl-default-bind-options\s+)(.+)$", re.IGNORECASE)
 _HAPROXY_MIN_VER_RE = re.compile(r"\bssl-min-ver\s+\S+", re.IGNORECASE)
-# IKE/IPsec proposal directives (Libreswan `ike=`/`esp=`, strongSwan swanctl `proposals`/`esp_proposals`/`ah_proposals`).
+# IKE/IPsec proposal directives (Libreswan `ike=`/`esp=`/`phase2alg=`, strongSwan swanctl `proposals`/`esp_proposals`/`ah_proposals`).
 # Anchored at line start or right after `{`/`;`, so nested swanctl blocks (`children { net { esp_proposals = ... } }`)
 # are rewritten exactly like top-level `proposals`, while prose such as `description: esp = ...` is not.
 _IKE_PROPOSAL_RE = re.compile(
-    r"((?:^|[{;])\s*(?:ike|esp|proposals|esp_proposals|ah_proposals)\s*[=:]\s*)([^\s{}#]+)",
+    r"((?:^|[{;])\s*(?:ike|esp|phase2alg|proposals|esp_proposals|ah_proposals)\s*[=:]\s*)([^\s{}#]+)",
     re.IGNORECASE,
 )
 # MODP <= 2048 (incl. RFC 5114 groups 22-24 as strongSwan names them) and Libreswan dhN aliases.
@@ -7560,6 +7560,32 @@ def _split_line_and_comment(raw_line: str, *, is_properties: bool = False, is_ov
 
 
 
+
+_IKE_DH_TARGETS = frozenset({"modp3072", "dh15"})
+
+
+def _dedupe_ike_dh_targets(value: str) -> str:
+    """Drop repeated MODP-3072 targets inside one proposal (`modp1024-modp2048` -> `modp3072`, `;dh14;dh22` -> `;dh15`).
+
+    Proposals (`,`) are kept apart; only a repeated rewrite target is removed, never any other token.
+    """
+    out = []
+    for proposal in value.split(","):
+        parts = re.split(r"([-;+])", proposal)
+        seen = False
+        kept: List[str] = []
+        for tok in parts:
+            if tok.lower() in _IKE_DH_TARGETS:
+                if seen:
+                    if kept and kept[-1] in "-;+":
+                        kept.pop()
+                    continue
+                seen = True
+            kept.append(tok)
+        out.append("".join(kept))
+    return ",".join(out)
+
+
 def _rewrite_ssh_token_list(
     raw_list: str,
     weak_tokens: frozenset,
@@ -7816,8 +7842,13 @@ def _rewrite_config_line_safely(
     #    and ECDLP-independent layers are RFC 9370 ML-KEM additional key exchange + RFC 8784 PPK (see docs).
     def _rewrite_ike_value(mo: "re.Match[str]") -> str:
         val = mo.group(2)
+        # Libreswan (`ike`/`esp`/`phase2alg`) takes the dhN aliases; strongSwan proposals only know `modp3072`.
+        directive = re.search(r"(ike|esp|phase2alg|proposals|esp_proposals|ah_proposals)\s*[=:]", mo.group(1), re.I)
+        libreswan = bool(directive) and directive.group(1).lower() in {"ike", "esp", "phase2alg"}
         val2 = _IKE_WEAK_MODP_RE.sub("modp3072", val)
-        val2 = _IKE_WEAK_DH_ALIAS_RE.sub("dh15", val2)
+        val2 = _IKE_WEAK_DH_ALIAS_RE.sub("dh15" if libreswan else "modp3072", val2)
+        if val2 != val:
+            val2 = _dedupe_ike_dh_targets(val2)
         return f"{mo.group(1)}{val2}"
 
     ike_updated = _IKE_PROPOSAL_RE.sub(_rewrite_ike_value, updated)
