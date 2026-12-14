@@ -572,6 +572,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 except (ValueError, OSError) as exc:
                     cert_audits.append({"file": rel_path, "error": str(exc)})
                     continue
+                except subprocess.CalledProcessError:
+                    # One unparsable certificate must not abort the whole directory audit.
+                    cert_audits.append({"file": rel_path, "error": "openssl could not parse this certificate"})
+                    continue
                 res["chain_file"] = rel_path
                 cert_audits.append({"file": rel_path, **res})
             out["certificate_audits"] = cert_audits
