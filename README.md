@@ -7,7 +7,7 @@
 [![Lean 4.36.0](https://img.shields.io/badge/Lean_4.36.0_(pinned)-5_Constructive_Proofs_(0_sorry)-brightgreen.svg)](#5-five-constructive-lean-4360-formal-proofs-0-sorryax-0-classicalchoice)
 [![Rust Zero-Unsafe](https://img.shields.io/badge/Rust-no__std_%7C_0_unsafe-orange.svg)](#6-live-real-world-validation-local-host--low-cost-gcp-e2-micro-spot-vm)
 [![Leak-Shield Gate](https://img.shields.io/badge/10--Scenario_Leak_Gate-10%2F10_(checked_in_CI)-success.svg)](#3b-10-scenario-adversarial-leak-resilience-shield-v160-leak-shield)
-[![Release](https://img.shields.io/badge/Release-v2.24.1-blueviolet.svg)](RELEASE_NOTES_v2.24.1.md)
+[![Release](https://img.shields.io/badge/Release-v2.25.0-blueviolet.svg)](RELEASE_NOTES_v2.25.0.md)
 
 > **What the CI badge covers:** every push/PR re-runs the Lean 4 proof check (toolchain pinned in [`lean-toolchain`](lean-toolchain)), the Python/Lean/Rust test suite, `cargo test`, the local firewall validation, the 10-scenario leak gate, the signed threat-feed check and the Mini-CIRG gate ([workflow](.github/workflows/cryptoshield-ci.yml)). Figures labelled *one-off measurement* below (e.g. the GCP Spot VM results) were recorded once and are **not** re-measured by CI.
 [![Red-Alert Review](https://img.shields.io/badge/Community-Call_to_Reproduce_%26_Red--Alert_Review-red.svg)](#8-call-to-community-reproduce-improve--red-alert-team-review)
@@ -76,8 +76,9 @@ Choose the deployment path that fits your team — **no enterprise license, no v
 
 | Deployment Mode | Setup Time | Cost / Footprint | What You Get Immediately | Command / Entry Point |
 | :--- | :---: | :---: | :--- | :--- |
+| **0. One-Command Quick-Protect (OSS & Enterprise CLI, Zero Dependencies)** | **60 sec** | Python 3.11 stdlib only (`pip install socrate-crypto`, works outside a checkout) | Preflight (`doctor`), full config + secret + X.509 cert (`--dir`) + JDK `java.security` + custody audit, CycloneDX 1.6 CBOM, non-lockout dry-run diffs, Option B strongSwan 5.9/6.0 selection, signed threat-feed verify, and staged rollout bundle | `socrate-crypto quick-protect --dir . --profile oss --out-dir ../cryptoshield-out` |
 | **1. Local Web GUI & Risk Console (Zero Dependencies)** | **1 min** | Python 3.11 stdlib only (`0` pip installs) | Bilingual FR/EN Web Dashboard at `http://127.0.0.1:8484`: Live Firewall Alerts, Read-Only Plan B Repo Scan + Dry-Run Diffs, 43-Profile Standard/OID Matcher (incl. `AES-256-GCM-SIV`), CycloneDX 1.6 CBOM Checker, and Pinned ECDSA-P384 Threat-Feed Updater | `bash deploy/shield_quickstart.sh --scan-dir /path/to/project` |
-| **2. Docker Compose Turnkey Stack (Firewall + Web GUI)** | **2 min** | ~50 MB RAM total (`read_only`, `cap_drop: ALL`, `ulimits: core=0`) | Default-ON Hybrid PQC `runux-crypto-fw` on `:8443/tcp` (TLS), `:8443/udp` (QUIC block), `:8500/udp` (IKEv2 PPK) + `cryptoshield-gui` dashboard locked to `127.0.0.1:8484` with mandatory Bearer token | [`sdk/docker/docker-compose.shield-gui.yml`](sdk/docker/docker-compose.shield-gui.yml) |
+| **2. Docker Compose Turnkey Stack (Firewall + Web GUI)** | **2 min** | ~50 MB RAM total (`read_only`, `cap_drop: ALL`, `ulimits: core=0`) | Monitor-by-default Hybrid PQC `runux-crypto-fw` on `:8443/tcp` (TLS), `:8443/udp` (QUIC block), `:8500/udp` (IKEv2 PPK) + `cryptoshield-gui` dashboard locked to `127.0.0.1:8484` with mandatory Bearer token | [`sdk/docker/docker-compose.shield-gui.yml`](sdk/docker/docker-compose.shield-gui.yml) |
 | **3. Multi-Cloud 3-Minute First-Level Shield (GCP / AWS / K8s)** | **3 min** | ~\$2–\$6/mo (`e2-micro` Spot VM; `1.12–1.20 MB` RSS, one-off measurement) or native AWS/K8s | Unified dry-run-by-default launcher for GCP Spot VM (`systemd 1.2 OK`), AWS ALB PQ TLS 1.3 + CloudFront `TLSv1.3_2025` Terraform, and Kubernetes `ingress-nginx` + `cert-manager` P-384 | [`deploy/cloud_quickstart.sh`](deploy/cloud_quickstart.sh) |
 | **4. GitHub Actions Fail-Closed CI Gate (SARIF 2.1.0)** | **2 min** | Free (GitHub Actions) | Blocks PRs introducing P-256 CAs, weak TLS/IKE, hardcoded keys, or BN254 precompiles; self-checks with 5 `AutoevolveAI` negative controls | [`sdk/github-action/cryptoshield-gate-template.yml`](sdk/github-action/cryptoshield-gate-template.yml) |
 | **5. Embed `#![no_std]` Rust Crate Directly** | **5 min** | Zero `unsafe`, zero heap | Drop-in TLS 1.3 (incl. HRR) & IKEv2/RFC 8784 PPK wire inspection inside any Rust proxy, service, or kernel | [`sdk/rust_embed_example/src/main.rs`](sdk/rust_embed_example/src/main.rs) |
@@ -85,6 +86,12 @@ Choose the deployment path that fits your team — **no enterprise license, no v
 ### Quickstart Commands
 
 ```bash
+# Fastest Path — One-Command Open-Source or Enterprise Quick-Protect (works after `pip install` outside any checkout!)
+# Open-source / SME fast CI triage (read-only on target; exits 1 on CRITICAL findings):
+socrate-crypto quick-protect --dir . --profile oss --out-dir ../cryptoshield-out --format md
+# Enterprise SecOps (strict fail-on HIGH, CycloneDX 1.6 CBOM, non-lockout diffs, strongSwan 5.9/6.0 selection):
+socrate-crypto quick-protect --dir /path/to/infra --profile enterprise --out-dir /tmp/cryptoshield-out --fail-on high
+
 # Step 0 — One-Command Environment Preflight (Python, OpenSSL ML-KEM, Docker, Rust, Ports, Signed Feed)
 PYTHONPATH=src python3 -m socrate_crypto.cli doctor
 # (Machine-readable JSON: `PYTHONPATH=src python3 -m socrate_crypto.cli doctor --json`)
@@ -94,7 +101,7 @@ bash deploy/shield_quickstart.sh --scan-dir .
 # -> Open http://127.0.0.1:8484 (FR/EN toggle, strict CSP, loopback-only by default)
 
 # Option B — Launch Hardened Firewall Shield + Web GUI via Docker Compose (2 minutes!)
-# Default-ON Hybrid PQC + UDP:8443 QUIC block + Core-Dump 0 + read-only non-root containers
+# Monitor-by-default Hybrid PQC + UDP:8443 QUIC block + Core-Dump 0 + read-only non-root containers
 bash deploy/cloud_quickstart.sh --check-only
 CRYPTOSHIELD_AUTH_TOKEN="$(openssl rand -hex 24)" \
 SCAN_TARGET="$(pwd)/your-app" \

@@ -92,6 +92,7 @@ from .standard_matcher import (
     propose_standard_migration_matrix,
     standard_matrix_to_markdown,
 )
+from .quick_protect import render_quick_protect_markdown, run_quick_protect
 from ._data import DEFAULT_THREAT_FEED, resolve_data_file
 from .threat_feed import (
     MAX_FEED_BYTES,
@@ -386,6 +387,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_ind_plan.add_argument("--dir", type=Path, required=True, help="Target repository/config directory to analyze (read-only).")
     p_ind_plan.add_argument("--custody-manifest", type=Path, help="Optional offline secp256k1 custody manifest JSON.")
+    p_ind_plan.add_argument(
+        "--ike-version-hint",
+        help="Optional strongSwan version hint (e.g. '5.9.13' or '6.0.1'); defaults safely to 5.9 LTS unless >= 6.0 is confirmed.",
+    )
 
     p_ep = sub.add_parser(
         "audit-endpoint",
@@ -553,6 +558,43 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_cdiff.add_argument("--allow-unknown", action="store_true", help="Allow newly introduced unrecognized CBOM algorithms.")
     p_cdiff.add_argument("--allow-empty", action="store_true", help="Allow empty baseline/candidate CBOMs.")
     p_cdiff.add_argument("--out", type=Path, help="Optional output JSON report path (refuses symlinks fail-closed).")
+
+    p_qp = sub.add_parser(
+        "quick-protect",
+        help="One-command OSS & Enterprise quick protection: preflight, full config+cert+secret audit, CycloneDX 1.6 CBOM, non-lockout dry-run diffs, version-matched Plan B templates & staged rollout bundle.",
+    )
+    p_qp.add_argument("--dir", type=Path, required=True, help="Target repository/config directory to analyze (strictly read-only).")
+    p_qp.add_argument(
+        "--profile",
+        choices=["oss", "enterprise"],
+        default="oss",
+        help="Protection profile: 'oss' (fast dev CI, default fail-on=critical) or 'enterprise' (strict SecOps/CBOM/monitor->enforce, default fail-on=high).",
+    )
+    p_qp.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to write self-contained protection bundle (report JSON, Markdown summary, cbom.cdx.json, dry_run_patches/, recommended_templates/).",
+    )
+    p_qp.add_argument(
+        "--ike-version-hint",
+        default=None,
+        help="Optional strongSwan version hint (e.g. '5.9.13' or '6.0.1') for Option B template selection.",
+    )
+    p_qp.add_argument(
+        "--fail-on",
+        choices=["none", "critical", "high", "medium"],
+        default=None,
+        help="Exit with code 1 when findings reach this severity (defaults: critical for oss, high for enterprise).",
+    )
+    p_qp.add_argument(
+        "--format",
+        choices=["json", "md"],
+        default="json",
+        help="Stdout output format: 'json' (default) or 'md' (Markdown playbook).",
+    )
+    p_qp.add_argument("--skip-doctor", action="store_true", help="Skip local environment preflight checks.")
+    p_qp.add_argument("--skip-feed", action="store_true", help="Skip signed threat-feed verification check.")
 
     args = parser.parse_args(argv)
 
@@ -771,7 +813,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "industry-plan":
         try:
-            res = generate_industry_remediation_plan(args.dir, custody_manifest=args.custody_manifest)
+            res = generate_industry_remediation_plan(
+                args.dir,
+                custody_manifest=args.custody_manifest,
+                ike_version_hint=args.ike_version_hint,
+            )
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
             print(json.dumps({"plan": "SocrateAI-CryptoShield-Industry-Plan-B", "error": str(exc)}, indent=2))
             return 2
@@ -1245,6 +1291,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         except (OSError, ValueError, UnicodeDecodeError, RecursionError, json.JSONDecodeError) as exc:
             print(
                 json.dumps({"tool": "SocrateAI-WaveB6.2-CBOM-Diff", "error": sanitize_doctor_text(str(exc))}, indent=2),
+                file=sys.stderr,
+            )
+            return 2
+
+    if args.command == "quick-protect":
+        try:
+            rep = run_quick_protect(
+                args.dir,
+                profile=args.profile,
+                out_dir=args.out_dir,
+                ike_version_hint=args.ike_version_hint,
+                fail_on=args.fail_on,
+                skip_doctor=bool(args.skip_doctor),
+                skip_feed=bool(args.skip_feed),
+            )
+            if args.format == "md":
+                print(render_quick_protect_markdown(rep))
+            else:
+                print(json.dumps(rep, indent=2, allow_nan=False))
+            return int(rep["exit_code"])
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError, json.JSONDecodeError) as exc:
+            print(
+                json.dumps({"tool": "SocrateAI-CryptoShield-Quick-Protect", "error": sanitize_doctor_text(str(exc))}, indent=2),
                 file=sys.stderr,
             )
             return 2

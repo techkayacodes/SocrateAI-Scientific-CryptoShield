@@ -142,6 +142,48 @@ class TestB3B4Templates(unittest.TestCase):
         self.assertIn("KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com", out)
         self.assertIn("--kty RSA --size 4096", sh.read_text(encoding="utf-8"))
 
+    def test_strongswan_option_b_dual_templates_and_planner_selection(self) -> None:
+        """PR #5 Option B: 5.9 LTS template has zero active ke1_ tokens; 6.0+ has ke1_mlkem1024 + mandatory PPK."""
+        swan59 = (KIT / "b3_vpn_ipsec/strongswan_rfc8784_ppk_swanctl.conf").read_text(encoding="utf-8")
+        swan60 = (KIT / "b3_vpn_ipsec/strongswan6_mlkem_ppk_swanctl.conf").read_text(encoding="utf-8")
+
+        active59 = "\n".join(ln for ln in swan59.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
+        active60 = "\n".join(ln for ln in swan60.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
+
+        # 5.9 LTS default: zero active ke1_ tokens, mandatory PPK
+        self.assertNotIn("ke1_", active59)
+        self.assertIn("ppk_required = yes", active59)
+        self.assertIn("proposals = aes256gcm16-prfsha384-ecp384", active59)
+        self.assertIn("esp_proposals = aes256gcm16-ecp384", active59)
+
+        # 6.0+ Option B template: active ke1_mlkem1024 in BOTH proposals and esp_proposals + mandatory PPK + honest doc note
+        self.assertIn("proposals = aes256gcm16-prfsha384-ecp384-ke1_mlkem1024,aes256gcm16-prfsha384-ecp384", active60)
+        self.assertIn("esp_proposals = aes256gcm16-ecp384-ke1_mlkem1024,aes256gcm16-ecp384", active60)
+        self.assertIn("ppk_required = yes", active60)
+        self.assertIn("syntax per strongSwan 6.0 docs, not load-tested", swan60)
+
+        # Planner auto-selection: 6.0+ only when confirmed, safe 5.9 fallback otherwise
+        sel_unknown = planb.select_strongswan_template()
+        self.assertEqual(sel_unknown["template"], planb.STRONGSWAN_59_TEMPLATE)
+        self.assertFalse(sel_unknown["mlkem_active"])
+
+        sel_59 = planb.select_strongswan_template(ike_version_hint="5.9.13")
+        self.assertEqual(sel_59["template"], planb.STRONGSWAN_59_TEMPLATE)
+        self.assertEqual(sel_59["resolved_version"], "5.9.13")
+
+        sel_60_hint = planb.select_strongswan_template(ike_version_hint="strongSwan 6.0.1")
+        self.assertEqual(sel_60_hint["template"], planb.STRONGSWAN_60_TEMPLATE)
+        self.assertTrue(sel_60_hint["mlkem_active"])
+        self.assertTrue(sel_60_hint["ppk_required"])
+
+        sel_60_det = planb.select_strongswan_template(detected_version=(6, 0, 0))
+        self.assertEqual(sel_60_det["template"], planb.STRONGSWAN_60_TEMPLATE)
+
+        # Garbage/unparseable hint fails safely to 5.9 LTS default
+        sel_bad = planb.select_strongswan_template(ike_version_hint="latest-unknown")
+        self.assertEqual(sel_bad["template"], planb.STRONGSWAN_59_TEMPLATE)
+        self.assertEqual(sel_bad["source"], "invalid_hint_fallback_5_9")
+
 
 class TestJwtGuardStages(unittest.TestCase):
     NOW = int(time.time())

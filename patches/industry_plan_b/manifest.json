@@ -54,7 +54,8 @@
     ],
     "B3_P1_VPN_IPsec": [
       "Libreswan RFC 8784 PPK (permit, then insist)",
-      "StrongSwan swanctl.conf RFC 8784 PPK + RFC 9370 ML-KEM-1024",
+      "StrongSwan 5.9 LTS swanctl.conf RFC 8784 Mandatory PPK (safe default)",
+      "StrongSwan 6.0+ swanctl.conf Hybrid RFC 9370 ML-KEM-1024 + RFC 8784 Mandatory PPK",
       "Rosenpass Post-Quantum Hybrid PSK Sidecar for WireGuard",
       "WireGuard Coordinated PSK Rotator",
       "OpenVPN 2.6+ TLS 1.3 + P-384 + tls-crypt-v2 256-bit PQ Wrap",
@@ -116,7 +117,7 @@
       "Multi-Framework Compliance Control Matrix (NSA PP-26-4956 / NIST IR 8547 / Chrome 164 / DORA / PCI 4.0.1) YAML"
     ]
   },
-  "file_count": 104,
+  "file_count": 105,
   "files": [
     "b1_webpki_proxies/Caddyfile.p384_tls13",
     "b1_webpki_proxies/apache_p384_tls13.conf",
@@ -175,6 +176,7 @@
     "b3_vpn_ipsec/nebula_mesh_p384_overlay.yaml",
     "b3_vpn_ipsec/openvpn_tls13_p384_tls_crypt_v2.conf",
     "b3_vpn_ipsec/rosenpass_wireguard_hybrid.toml",
+    "b3_vpn_ipsec/strongswan6_mlkem_ppk_swanctl.conf",
     "b3_vpn_ipsec/strongswan_rfc8784_ppk_swanctl.conf",
     "b3_vpn_ipsec/tailscale_headscale_ztna_acl.json",
     "b3_vpn_ipsec/wireguard_hardened_psk.conf",

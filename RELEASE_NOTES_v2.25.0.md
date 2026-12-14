@@ -91,8 +91,27 @@ Planned in this release series:
   WebPKI hedge, ML-DSA/SLH-DSA for internal PKI (P3); HS384 only for single issuer = single verifier (P4).
 - Correct NIST IR 8547 and CNSA 2.0 wording in code (P5); CBOM OIDs, version, certificate decoding,
   matcher gaps and full token masking (P6).
+- **strongSwan Option B (dual templates + planner selection):** keeps `strongswan_rfc8784_ppk_swanctl.conf`
+  as the 5.9 LTS-safe default (`ecp384` + mandatory RFC 8784 PPK, zero active `ke1_` tokens) and adds
+  `strongswan6_mlkem_ppk_swanctl.conf` (`ecp384` + active RFC 9370 `ke1_mlkem1024` + mandatory PPK, syntax per
+  strongSwan 6.0 docs), with `select_strongswan_template` / `--ike-version-hint` choosing 6.0+ only when
+  strongSwan `>= 6.0` is confirmed.
+
+## Change set E — Wave B5.4 Custody/KMS/Web3Signer/EIP-712 & One-Command `quick-protect`
+
+- **Wave B5.4 (105 total Plan B templates):** Multi-Cloud KMS/CloudHSM Terraform (`cloud_kms_signing_key_policy.tf`),
+  Bitcoin BIP-380/388 Miniscript `wsh()` CSV Timelock Vault Policy (`btc_miniscript_vault_policy.yaml`),
+  Ethereum Web3Signer Institutional Validator Policy (`eth_web3signer_validator_policy.yaml`), and EIP-712 /
+  Permit2 Guardrail Policy (`eip712_permit2_signing_policy.json`), plus zero-dependency offline auditors
+  (`audit-eip712`, `audit_miniscript_vault_descriptor`) and Rule 26 dry-run diffs.
+- **One-Command `socrate-crypto quick-protect` (OSS & Enterprise):** runs preflight (`doctor`), full
+  config + secret + X.509 certificate (`--dir`) + JDK `java.security` + custody audit, CycloneDX 1.6 CBOM
+  with HNDL mapping, non-lockout dry-run diffs, signed threat-feed verification, and exports a self-contained
+  protection bundle (`quick_protect_report.json`, `quick_protect_summary.md`, `cbom.cdx.json`,
+  `dry_run_patches/`, and version-matched `recommended_templates/`) — works straight after
+  `pip install socrate-crypto` outside any checkout via the E-4 wheel bundle.
 
 ## Verification
 
 Run the full suite with `PYTHONPATH=src python3 -W error::SyntaxWarning -m unittest discover -s tests -v`.
-The maintainer will record the final test counts for the merged release here.
+

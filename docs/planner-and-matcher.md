@@ -151,8 +151,12 @@ shipped but depend on a product version that we could not check here:
 - Libreswan: whether `ppk=propose` is accepted as a synonym of `ppk=permit` in your release; the log
   wording that confirms the PPK was used; and whether and with which keyword your release supports
   RFC 9370 ML-KEM (`ike=` syntax not shipped).
-- strongSwan: the RFC 9370 additional key-exchange keywords (for example `ke1_mlkem768`), not shipped
-  by the planner.
+- strongSwan (Option B dual templates): `strongswan_rfc8784_ppk_swanctl.conf` is the safe 5.9 LTS
+  default (`ecp384` + mandatory RFC 8784 PPK, zero `ke1_` tokens); `strongswan6_mlkem_ppk_swanctl.conf`
+  adds active RFC 9370 `ke1_mlkem1024` in both `proposals` and `esp_proposals` while keeping mandatory
+  PPK (syntax per strongSwan 6.0 docs, not yet load-tested on a strongSwan 6.0 VM). The planner
+  (`select_strongswan_template` / `industry-plan --ike-version-hint`) picks 6.0+ only when strongSwan
+  `>= 6.0` is detected or hinted, falling back safely to 5.9 when unknown.
 - AWS: the exact name of the TLS 1.2 + PQ ALB policy (`ELBSecurityPolicy-TLS13-1-2-PQ-*`), and which
   key algorithms ACM can issue (vs. import) for an RSA-3072/4096 certificate.
 - JOSE: the ML-DSA `alg` names (`ML-DSA-44/65/87`) follow an IETF draft. Accept them only when your

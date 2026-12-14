@@ -1624,7 +1624,8 @@ class TestIndustryPlanBSolution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "plan_b"
             manifest = generate_industry_plan_b_kit(out)
-            self.assertEqual(manifest["file_count"], 104)
+            self.assertEqual(manifest["file_count"], 105)
+            self.assertTrue((out / "b3_vpn_ipsec/strongswan6_mlkem_ppk_swanctl.conf").is_file())
             self.assertTrue((out / "b5_secp256k1_custody/cloud_kms_signing_key_policy.tf").is_file())
             self.assertTrue((out / "b5_secp256k1_custody/btc_miniscript_vault_policy.yaml").is_file())
             self.assertTrue((out / "b5_secp256k1_custody/eth_web3signer_validator_policy.yaml").is_file())
@@ -3859,12 +3860,12 @@ class TestV2ReleaseDockerCloudAndTrustDocs(unittest.TestCase):
     """Verify v2.0.0 release metadata, hardened Docker/Cloud quickstart, and Red-Alert community docs."""
 
     def test_v2_release_packaging_docker_hardening_and_cloud_quickstart(self) -> None:
-        # 1. Canonical MIT LICENSE + pyproject.toml at 2.24.1 + Rust crates MIT + community trust docs
+        # 1. Canonical MIT LICENSE + pyproject.toml at 2.25.0 + Rust crates MIT + community trust docs
         lic_txt = (ROOT / "LICENSE").read_text(encoding="utf-8")
         self.assertIn("MIT License", lic_txt)
         self.assertIn("Permission is hereby granted, free of charge", lic_txt)
         pyproject_txt = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "2.24.1"', pyproject_txt)
+        self.assertIn('version = "2.25.0"', pyproject_txt)
         # numpy is an optional extra, never a hard runtime dependency
         self.assertIn('sim = ["numpy>=1.24"]', pyproject_txt)
         self.assertIn("dependencies = []", pyproject_txt)

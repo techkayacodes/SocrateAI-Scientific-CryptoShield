@@ -3008,7 +3008,8 @@ STRONGSWAN_RFC8784_PPK_SWANCTL_CONF = """# Plan B [P1.1 / Wave B3] — StrongSwa
 # Version gate: StrongSwan 5.9.x (Ubuntu 24.04, Debian 12, RHEL 9) does not know `ke1_mlkem1024`; it rejects the
 # proposal and DISCARDS the whole connection ("invalid value for: proposals"), so the tunnel never comes up.
 # The active proposals below load on 5.9+; post-quantum protection comes from the mandatory 256-bit RFC 8784 PPK
-# (`ppk_required = yes`). On StrongSwan 6.0+ (`swanctl --version`), add the RFC 9370 ML-KEM-1024 key exchange first:
+# (`ppk_required = yes`). On StrongSwan 6.0+ (`swanctl --version`), deploy `strongswan6_mlkem_ppk_swanctl.conf`
+# (which enables RFC 9370 ML-KEM-1024 alongside mandatory PPK), or add the RFC 9370 ML-KEM-1024 key exchange first:
 #   proposals = aes256gcm16-prfsha384-ecp384-ke1_mlkem1024,aes256gcm16-prfsha384-ecp384
 #   esp_proposals = aes256gcm16-ecp384-ke1_mlkem1024,aes256gcm16-ecp384
 # Validate with `swanctl --load-conns` ("successfully loaded 1 connections") before relying on the tunnel.
@@ -3040,6 +3041,50 @@ connections {
                 local_ts = 10.10.0.0/16
                 remote_ts = 10.20.0.0/16
                 esp_proposals = aes256gcm16-ecp384
+                rekey_time = 1h
+                start_action = start
+                dpd_action = restart
+            }
+        }
+    }
+}
+"""
+
+STRONGSWAN6_MLKEM_PPK_SWANCTL_CONF = """# Plan B [P1.1 / Wave B3 Option B] — StrongSwan 6.0+ `swanctl.conf` Hybrid RFC 9370 ML-KEM-1024 + RFC 8784 Mandatory PPK
+# Version gate: REQUIRES strongSwan >= 6.0 (`swanctl --version`) with the `ml` / `openssl` ML-KEM plugin enabled.
+# Status note: syntax per strongSwan 6.0 docs, not load-tested on strongSwan 6.0 yet (do NOT deploy on 5.9.x LTS —
+# 5.9.x rejects `ke1_mlkem1024` and discards the whole connection; use `strongswan_rfc8784_ppk_swanctl.conf` on 5.9.x).
+# Defense in depth: RFC 8784 mandatory PPK (`ppk_required = yes`) stays enabled alongside RFC 9370 ML-KEM-1024,
+# so both peers retain symmetric post-quantum protection even against a future lattice break.
+# Validate with `swanctl --load-conns` ("successfully loaded 1 connections") before cutting over traffic.
+# Deploy to `/etc/swanctl/conf.d/enterprise_mlkem_ppk.conf` and place your 256-bit PPK in a separate `0600` file
+# under `/etc/swanctl/conf.d/ppk_site_ab.conf` (auto-included by default `swanctl.conf`; NEVER commit PPKs to Git!).
+connections {
+    enterprise-site-to-site-mlkem-ppk {
+        version = 2
+        proposals = aes256gcm16-prfsha384-ecp384-ke1_mlkem1024,aes256gcm16-prfsha384-ecp384
+        rekey_time = 4h
+        dpd_delay = 30s
+        ppk_id = site-ab-ppk-2026q4
+        ppk_required = yes
+
+        local_addrs = 198.51.100.10
+        remote_addrs = 203.0.113.20
+
+        local {
+            auth = pubkey
+            certs = gw-a-p384.crt
+            id = gw-a.example.com
+        }
+        remote {
+            auth = pubkey
+            id = gw-b.example.com
+        }
+        children {
+            corp-net {
+                local_ts = 10.10.0.0/16
+                remote_ts = 10.20.0.0/16
+                esp_proposals = aes256gcm16-ecp384-ke1_mlkem1024,aes256gcm16-ecp384
                 rekey_time = 1h
                 start_action = start
                 dpd_action = restart
@@ -7170,6 +7215,7 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
         "b2_bn254_zk/eip4844_kzg_da_pqc_transition_policy.json": EIP4844_KZG_DA_PQC_TRANSITION_POLICY_JSON,
         "b3_vpn_ipsec/libreswan_rfc8784_ppk.conf": LIBRESWAN_RFC8784_PPK_CONF,
         "b3_vpn_ipsec/strongswan_rfc8784_ppk_swanctl.conf": STRONGSWAN_RFC8784_PPK_SWANCTL_CONF,
+        "b3_vpn_ipsec/strongswan6_mlkem_ppk_swanctl.conf": STRONGSWAN6_MLKEM_PPK_SWANCTL_CONF,
         "b3_vpn_ipsec/rosenpass_wireguard_hybrid.toml": ROSENPASS_WIREGUARD_HYBRID_TOML,
         "b3_vpn_ipsec/wireguard_psk_rotator.sh": WIREGUARD_PSK_ROTATOR_SH,
         "b3_vpn_ipsec/openvpn_tls13_p384_tls_crypt_v2.conf": OPENVPN_TLS13_P384_TLS_CRYPT_V2_CONF,
@@ -7290,7 +7336,8 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
             ],
             "B3_P1_VPN_IPsec": [
                 "Libreswan RFC 8784 PPK (permit, then insist)",
-                "StrongSwan swanctl.conf RFC 8784 PPK + RFC 9370 ML-KEM-1024",
+                "StrongSwan 5.9 LTS swanctl.conf RFC 8784 Mandatory PPK (safe default)",
+                "StrongSwan 6.0+ swanctl.conf Hybrid RFC 9370 ML-KEM-1024 + RFC 8784 Mandatory PPK",
                 "Rosenpass Post-Quantum Hybrid PSK Sidecar for WireGuard",
                 "WireGuard Coordinated PSK Rotator",
                 "OpenVPN 2.6+ TLS 1.3 + P-384 + tls-crypt-v2 256-bit PQ Wrap",
@@ -10045,9 +10092,87 @@ def _match_finding_to_standard(finding: Dict[str, Any]) -> Optional[Dict[str, An
     return match_standard_algorithm(fallback) if fallback else None
 
 
+STRONGSWAN_59_TEMPLATE = "patches/industry_plan_b/b3_vpn_ipsec/strongswan_rfc8784_ppk_swanctl.conf"
+STRONGSWAN_60_TEMPLATE = "patches/industry_plan_b/b3_vpn_ipsec/strongswan6_mlkem_ppk_swanctl.conf"
+_STRONGSWAN_VER_RE = re.compile(r"\b(\d+)\.(\d+)(?:\.(\d+))?\b")
+
+
+def _parse_semver_tuple(raw: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    m = _STRONGSWAN_VER_RE.search(raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or "0"))
+
+
+def detect_strongswan_version(swanctl_bin: Optional[str] = None) -> Optional[Tuple[int, int, int]]:
+    """Safely detect local strongSwan version via `swanctl --version` (filtering relative PATH entries)."""
+    import os as _os
+    import shutil as _shutil
+
+    if swanctl_bin is None:
+        raw_path = _os.environ.get("PATH", "")
+        safe_path = _os.pathsep.join(
+            seg for seg in raw_path.split(_os.pathsep) if seg and _os.path.isabs(seg)
+        )
+        swanctl_bin = _shutil.which("swanctl", path=safe_path)
+    if not swanctl_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [swanctl_bin, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or ""))[:4096]
+    return _parse_semver_tuple(out)
+
+
+def select_strongswan_template(
+    ike_version_hint: Optional[str] = None,
+    detected_version: Optional[Tuple[int, int, int]] = None,
+) -> Dict[str, Any]:
+    """Option B planner rule: pick strongSwan 6.0+ ML-KEM+PPK template only when >= 6.0 is confirmed,
+    otherwise fall back safely to the 5.9 LTS-compatible PPK template (never discards connections on 5.9.x)."""
+    source = "fallback_default_5_9"
+    ver: Optional[Tuple[int, int, int]] = None
+    if ike_version_hint is not None:
+        ver = _parse_semver_tuple(ike_version_hint)
+        source = "ike_version_hint" if ver is not None else "invalid_hint_fallback_5_9"
+    elif detected_version is not None:
+        ver = detected_version
+        source = "detected_swanctl"
+
+    if ver is not None and ver[0] >= 6:
+        return {
+            "template": STRONGSWAN_60_TEMPLATE,
+            "version_tier": "strongswan-6.0+",
+            "resolved_version": f"{ver[0]}.{ver[1]}.{ver[2]}",
+            "source": source,
+            "mlkem_active": True,
+            "ppk_required": True,
+            "note": "strongSwan >= 6.0 confirmed: RFC 9370 ke1_mlkem1024 + mandatory RFC 8784 PPK (syntax per strongSwan 6.0 docs; validate with `swanctl --load-conns`).",
+        }
+    return {
+        "template": STRONGSWAN_59_TEMPLATE,
+        "version_tier": "strongswan-5.9-lts",
+        "resolved_version": f"{ver[0]}.{ver[1]}.{ver[2]}" if ver is not None else "unknown",
+        "source": source,
+        "mlkem_active": False,
+        "ppk_required": True,
+        "note": "Safe 5.9 LTS default (Ubuntu 24.04 / Debian 12 / RHEL 9): ecp384 + mandatory RFC 8784 PPK (no `ke1_` token). Upgrade to `strongswan6_mlkem_ppk_swanctl.conf` once on strongSwan >= 6.0.",
+    }
+
+
 def generate_industry_remediation_plan(
     target_dir: Path,
     custody_manifest: Optional[Path] = None,
+    ike_version_hint: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Scan any repository and produce a prioritized Plan B (B1–B5) remediation plan + safe dry-run diffs.
 
@@ -10055,6 +10180,12 @@ def generate_industry_remediation_plan(
     """
     if not target_dir.exists() or not target_dir.is_dir():
         raise ValueError(f"target_dir does not exist or is not a directory: {target_dir}")
+
+    detected_swan = detect_strongswan_version() if ike_version_hint is None else None
+    strongswan_selection = select_strongswan_template(
+        ike_version_hint=ike_version_hint,
+        detected_version=detected_swan,
+    )
 
     cfg_rep = audit_config_directory(target_dir)
     bn_rep = audit_bn254_directory(target_dir)
@@ -11035,6 +11166,7 @@ def generate_industry_remediation_plan(
         "p1_findings": sum(w["p1_findings"] for w in workstreams_out),
         "workstreams": workstreams_out,
         "standard_algorithm_matches": std_matches_sorted,
+        "strongswan_template_selection": strongswan_selection,
         "dry_run_patch_diffs_count": len(dry_run_diffs),
         "dry_run_patch_diffs": dry_run_diffs,
         "custody_migration_plan": custody_plan,
