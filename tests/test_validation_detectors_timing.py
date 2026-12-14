@@ -115,7 +115,7 @@ class TestInterleavingHarness(unittest.TestCase):
                     return False
             return True
 
-        res = M.dudect_measure_and_test(leaky, lambda: bytes(secret), lambda: os.urandom(64), 20000)
+        res = M.dudect_measure_and_test(leaky, lambda: bytes(bytearray(secret)), lambda: os.urandom(64), 20000)
         self.assertEqual(res["threshold"], M.DUDECT_STRICT_T_THRESHOLD)
         self.assertTrue(res["leak_detected"], res)
 
@@ -125,7 +125,7 @@ class TestInterleavingHarness(unittest.TestCase):
         ts = []
         for _ in range(3):
             r = M.dudect_measure_and_test(
-                lambda x: hmac.compare_digest(secret, x), lambda: bytes(secret), lambda: os.urandom(64), 20000
+                lambda x: hmac.compare_digest(secret, x), lambda: bytes(bytearray(secret)), lambda: os.urandom(64), 20000
             )
             ts.append(max(abs(r["order1_t_statistic"]), abs(r["cropped_t_statistic"])))
         self.assertLess(statistics.median(ts), M.DUDECT_STRICT_T_THRESHOLD, ts)
