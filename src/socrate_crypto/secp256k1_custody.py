@@ -17,6 +17,7 @@ import json
 import math
 import re
 import struct
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -2882,3 +2883,908 @@ def audit_psbt_base64(
     except Exception as exc:
         raise ValueError(f"Invalid Base64 PSBT encoding: {exc}") from exc
     return audit_psbt_bytes(raw, max_fee_share_pct=max_fee_share_pct, max_fee_sats=max_fee_sats)
+
+
+# ---------------------------------------------------------------------------
+# Wave B5.4: Zero-Dependency Offline EIP-712 / Permit2 Cryptographic Auditor
+# & Bitcoin BIP-380/388 Miniscript wsh() CSV Timelock Vault Descriptor Auditor
+# ---------------------------------------------------------------------------
+
+_EIP712_AMOUNT_KEYS = frozenset({
+    "value", "values", "amount", "amounts", "allowance", "allowances", "limit", "maxamount", "amount0", "amount1",
+})
+_EIP712_DEADLINE_KEYS = frozenset({
+    "deadline", "sigdeadline", "expiration", "expiry", "validuntil", "endtime",
+})
+_EIP712_SPENDER_KEYS = frozenset({
+    "spender", "spenders", "operator", "operators", "to", "recipient", "delegate", "authorizedspender",
+})
+_EIP712_SECRET_KEYS = frozenset({
+    "privatekey", "privkey", "mnemonic", "seedphrase", "xprv",
+})
+_EIP712_UNLIMITED_FLOOR = (1 << 128) - 1  # Catches uint128_max, uint160_max (Permit2), uint256_max
+_EIP712_INFINITE_TIME_FLOOR = 1 << 40     # Year > 36,812 CE (catches uint48_max / uint256_max)
+_EIP712_MAX_DEPTH = 8
+_EIP712_MAX_NODES = 512
+_EIP712_HEX_INT_RE = re.compile(r"\A0[xX][0-9a-fA-F]{1,128}\Z")
+_EIP712_DEC_INT_RE = re.compile(r"\A-?[0-9]{1,128}\Z")
+_EIP712_SOLIDITY_BASE_RE = re.compile(
+    r"\A(?:address|bool|string|bytes(?:[1-9]|[12][0-9]|3[0-2])?|u?int(?:8|16|24|32|40|48|56|64|72|80|88|96|104|112|120|128|136|144|152|160|168|176|184|192|200|208|216|224|232|240|248|256)?)(?:\[[0-9]*\])*\Z"
+)
+_MINISCRIPT_EXTPUB_RE = re.compile(r"(?:\[[^\]]*\])?(?:xpub|tpub|ypub|zpub|Ypub|Zpub)[1-9A-HJ-NP-Za-km-z]{20,}")
+_MINISCRIPT_BRACKET_RE = re.compile(r"\[([^\]]*)\]")
+_MINISCRIPT_VALID_ORIGIN_RE = re.compile(r"\A([0-9a-fA-F]{8})((?:/[0-9]+[hH']?)+)\Z")
+_MINISCRIPT_WRAPPER_PREFIX_RE = re.compile(r"\A(?:[ascdvjntlu]+:)+")
+
+
+def _parse_eip712_int(val: Any) -> Tuple[Optional[int], bool]:
+    """Parse an EIP-712 integer (strict int or bounded decimal/hex string; rejects bool/float/NaN)."""
+    if isinstance(val, bool) or val is None:
+        return None, True
+    if isinstance(val, int):
+        if val.bit_length() > 512:
+            return None, True
+        return val, False
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or len(s) > 130:
+            return None, True
+        if _EIP712_HEX_INT_RE.match(s):
+            return int(s, 16), False
+        if _EIP712_DEC_INT_RE.match(s):
+            return int(s, 10), False
+        return None, True
+    return None, True
+
+
+def _check_eip712_duplicate_case_keys(obj: Any, path: str, depth: int = 0) -> None:
+    """Reject case-insensitive key collisions & excessive nesting inside EIP-712 JSON objects fail-closed."""
+    if depth > _EIP712_MAX_DEPTH:
+        raise ValueError(f"EIP-712 payload nesting exceeds safety limit ({_EIP712_MAX_DEPTH}) at {path}")
+    if isinstance(obj, dict):
+        seen: Dict[str, str] = {}
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise ValueError(f"Non-string key in EIP-712 object at {path}")
+            kl = k.lower()
+            if kl in seen:
+                raise ValueError(f"Case-colliding duplicate key `{k}` vs `{seen[kl]}` in EIP-712 payload at {path}")
+            seen[kl] = k
+            _check_eip712_duplicate_case_keys(v, f"{path}.{k}", depth + 1)
+    elif isinstance(obj, list):
+        if len(obj) > 256:
+            raise ValueError(f"EIP-712 array length exceeds safety cap at {path}")
+        for idx, item in enumerate(obj):
+            _check_eip712_duplicate_case_keys(item, f"{path}[{idx}]", depth + 1)
+
+
+def _canonical_eip712_encode_type(types_map: Dict[str, Any], primary_type: str) -> str:
+    """Compute canonical EIP-712 `encodeType(primaryType)` string with cycle & size bounds."""
+    if primary_type not in types_map:
+        raise ValueError(f"EIP-712 primaryType `{primary_type}` missing from `types`")
+    visited: Dict[str, List[Tuple[str, str]]] = {}
+    queue: List[str] = [primary_type]
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        if len(visited) >= 64:
+            raise ValueError("EIP-712 `types` graph exceeds 64 struct limit")
+        fields = types_map.get(cur)
+        if not isinstance(fields, list):
+            raise ValueError(f"EIP-712 type `{cur}` must be a list of {{name, type}} descriptors")
+        parsed_fields: List[Tuple[str, str]] = []
+        seen_field_names: set = set()
+        for entry in fields:
+            if not isinstance(entry, dict):
+                raise ValueError(f"Malformed field descriptor in EIP-712 type `{cur}`")
+            fn = entry.get("name")
+            ft = entry.get("type")
+            if not isinstance(fn, str) or not fn or not isinstance(ft, str) or not ft:
+                raise ValueError(f"Invalid field name/type in EIP-712 type `{cur}`")
+            # RT-B54-L2-H1: Reject duplicate/case-colliding field names in EIP-712 struct definitions!
+            fn_l = fn.strip().lower()
+            if fn_l in seen_field_names:
+                raise ValueError(f"Duplicate/case-colliding field `{fn}` in EIP-712 type `{cur}`")
+            seen_field_names.add(fn_l)
+            parsed_fields.append((ft, fn))
+            base_t = ft.split("[", 1)[0]
+            if base_t in types_map and base_t not in visited:
+                queue.append(base_t)
+            elif base_t not in types_map and not _EIP712_SOLIDITY_BASE_RE.match(ft):
+                raise ValueError(f"Unknown or invalid EIP-712 field type `{ft}` in `{cur}`")
+        visited[cur] = parsed_fields
+
+    ordered_names = [primary_type] + sorted(k for k in visited.keys() if k != primary_type)
+    parts = []
+    for tname in ordered_names:
+        f_str = ",".join(f"{ft} {fn}" for ft, fn in visited[tname])
+        parts.append(f"{tname}({f_str})")
+    return "".join(parts)
+
+
+def audit_eip712_payload(
+    payload: Dict[str, Any],
+    *,
+    now_unix: Optional[int] = None,
+    max_deadline_seconds: int = 86_400,
+    allowed_spenders: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Audit an offline EIP-712 Typed-Data / Permit / Permit2 / Safe signing payload fail-closed.
+
+    Enforces mandatory `types.EIP712Domain` with exact Solidity types (`uint256 chainId` and
+    `address verifyingContract`), fail-closed depth/node limits, `UINT128/160/256_MAX` unlimited
+    approvals (scalar & nested lists), infinite/excessive deadlines, strict `operation == 0` (`CALL`),
+    `SetApprovalForAll` NFT drainers, EIP-7702 authorization signing, untrusted/zero/non-string
+    spenders, embedded private keys, and strict RFC 8259 JSON (`allow_nan=False`).
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("EIP-712 payload must be a JSON object")
+    if isinstance(max_deadline_seconds, bool) or not isinstance(max_deadline_seconds, int) or max_deadline_seconds <= 0:
+        raise ValueError(f"max_deadline_seconds must be a positive integer, got {max_deadline_seconds!r}")
+    if now_unix is not None and (isinstance(now_unix, bool) or not isinstance(now_unix, int) or now_unix < 0):
+        raise ValueError(f"now_unix must be a non-negative integer, got {now_unix!r}")
+
+    _check_eip712_duplicate_case_keys(payload, "$")
+
+    domain = payload.get("domain")
+    primary_type = payload.get("primaryType")
+    types_map = payload.get("types")
+    message = payload.get("message")
+    if not isinstance(domain, dict):
+        raise ValueError("EIP-712 payload missing object `domain`")
+    if not isinstance(primary_type, str) or not primary_type.strip():
+        raise ValueError("EIP-712 payload missing non-empty string `primaryType`")
+    if not isinstance(types_map, dict):
+        raise ValueError("EIP-712 payload missing object `types`")
+    if not isinstance(message, dict):
+        raise ValueError("EIP-712 payload missing object `message`")
+
+    encode_type = _canonical_eip712_encode_type(types_map, primary_type)
+    # RT-B54-L1-M2: Strict RFC 8259 JSON canonicalization (rejects NaN / Infinity fail-closed!)
+    try:
+        canon_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"EIP-712 payload contains non-RFC8259 JSON values (e.g. NaN/Infinity): {exc}") from exc
+    payload_sha256 = hashlib.sha256(canon_bytes).hexdigest()
+
+    norm_allowed_spenders: Optional[set] = None
+    if allowed_spenders is not None:
+        norm_allowed_spenders = set()
+        for sp in allowed_spenders:
+            if not isinstance(sp, str) or not _ETH_ADDR_RE.match(sp.strip()) or sp.strip().lower() == _ETH_ZERO_ADDR:
+                raise ValueError(f"Invalid allowed_spender address: {sp!r}")
+            norm_allowed_spenders.add(sp.strip().lower())
+
+    eff_now = int(time.time()) if now_unix is None else now_unix
+    findings: List[Dict[str, Any]] = []
+
+    # RT-B54-L1-C2: `types.EIP712Domain` is MANDATORY (exact case & exact Solidity types)!
+    domain_type_map: Dict[str, str] = {}
+    if "EIP712Domain" in types_map:
+        _canonical_eip712_encode_type(types_map, "EIP712Domain")
+        raw_dt = types_map["EIP712Domain"]
+        for item in raw_dt:
+            if isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("type"), str):
+                domain_type_map[item["name"]] = item["type"].strip()
+
+    # 1. Domain chainId binding (cross-chain replay defense)
+    chain_id_raw = domain.get("chainId")
+    chain_id_val, chain_id_bad = _parse_eip712_int(chain_id_raw)
+    chain_id_type_ok = domain_type_map.get("chainId") == "uint256"
+    if chain_id_bad or chain_id_val is None or chain_id_val <= 0 or not chain_id_type_ok:
+        findings.append({
+            "rule_id": "eip712-missing-domain-chain-id",
+            "severity": "CRITICAL",
+            "location": "eip712:domain.chainId",
+            "summary": (
+                f"EIP-712 domain lacks a positive hashed `uint256 chainId` "
+                f"(value={chain_id_raw!r}, declared_type={domain_type_map.get('chainId')!r}), enabling cross-chain signature replay."
+            ),
+            "remediation": "Bind a strictly positive `domain.chainId` AND declare `{\"name\": \"chainId\", \"type\": \"uint256\"}` in `types.EIP712Domain` (`eip712_permit2_signing_policy.json`).",
+            "matched_token": "eip712-missing-domain-chain-id",
+        })
+
+    # 2. Domain verifyingContract binding (cross-contract replay defense)
+    vc_raw = domain.get("verifyingContract")
+    vc_valid = isinstance(vc_raw, str) and bool(_ETH_ADDR_RE.match(vc_raw.strip())) and vc_raw.strip().lower() != _ETH_ZERO_ADDR
+    vc_type_ok = domain_type_map.get("verifyingContract") == "address"
+    if not vc_valid or not vc_type_ok:
+        findings.append({
+            "rule_id": "eip712-missing-or-zero-verifying-contract",
+            "severity": "CRITICAL",
+            "location": "eip712:domain.verifyingContract",
+            "summary": (
+                f"EIP-712 domain lacks a non-zero 20-byte hashed `address verifyingContract` "
+                f"(value={vc_raw!r}, declared_type={domain_type_map.get('verifyingContract')!r}), enabling cross-contract replay."
+            ),
+            "remediation": "Bind the pinned non-zero contract address in `domain.verifyingContract` AND declare `{\"name\": \"verifyingContract\", \"type\": \"address\"}` in `types.EIP712Domain` (`eip712_permit2_signing_policy.json`).",
+            "matched_token": "eip712-missing-or-zero-verifying-contract",
+        })
+
+    # 3. PrimaryType high-risk drainer / EIP-7702 checks (normalized against underscores/separators, RT-B54-L1-C4)
+    pt_norm = re.sub(r"[^a-z0-9]", "", primary_type.strip().lower())
+    if "setapprovalforall" in pt_norm or "approveforall" in pt_norm:
+        findings.append({
+            "rule_id": "eip712-set-approval-for-all",
+            "severity": "CRITICAL",
+            "location": "eip712:primaryType",
+            "summary": f"EIP-712 primaryType `{primary_type}` grants blanket operator approval (`SetApprovalForAll` drainer vector).",
+            "remediation": "Reject blanket operator approvals and require exact per-asset bounded allowances (`eip712_permit2_signing_policy.json`).",
+            "matched_token": "eip712-set-approval-for-all",
+        })
+    if "eip7702" in pt_norm or pt_norm == "authorization" or "delegation" in pt_norm:
+        findings.append({
+            "rule_id": "eth-eip7702-delegation-custody-risk",
+            "severity": "CRITICAL",
+            "location": "eip712:primaryType",
+            "summary": f"EIP-712 primaryType `{primary_type}` signs an EOA delegation/EIP-7702 authorization exposing master-key custody takeover.",
+            "remediation": "Forbid EIP-7702 delegation signing on custody accounts (`eip7702_delegation_blocklist_policy.yaml`, `eip712_permit2_signing_policy.json`).",
+            "matched_token": "eth-eip7702-delegation-custody-risk",
+        })
+
+    # 4. Bounded fail-closed recursive traversal of `message` (RT-B54-L1-C3, C4 & RT-B54-L2-H2)
+    node_budget = [_EIP712_MAX_NODES]
+
+    def _check_amount_scalar(val_item: Any, loc_path: str) -> None:
+        amt, bad = _parse_eip712_int(val_item)
+        if bad or amt is None or amt < 0 or amt >= _EIP712_UNLIMITED_FLOOR:
+            findings.append({
+                "rule_id": "eip712-unlimited-approval",
+                "severity": "CRITICAL",
+                "location": f"eip712:{loc_path}",
+                "summary": f"EIP-712 approval amount `{loc_path}={val_item!r}` is unlimited (>= 2^128-1, e.g. UINT160_MAX/UINT256_MAX) or invalid.",
+                "remediation": "Replace unlimited approvals with exact minimal per-transaction allowance (`eip712_permit2_signing_policy.json`).",
+                "matched_token": "eip712-unlimited-approval",
+            })
+
+    def _check_deadline_scalar(val_item: Any, loc_path: str) -> None:
+        dl, bad = _parse_eip712_int(val_item)
+        if bad or dl is None or dl <= 0 or dl >= _EIP712_INFINITE_TIME_FLOOR or dl > (eff_now + max_deadline_seconds):
+            findings.append({
+                "rule_id": "eip712-excessive-deadline",
+                "severity": "HIGH",
+                "location": f"eip712:{loc_path}",
+                "summary": f"EIP-712 deadline/expiration `{loc_path}={val_item!r}` is infinite, invalid, or exceeds +{max_deadline_seconds}s ceiling.",
+                "remediation": "Enforce short-lived bounded deadlines (`<= 3600s` for Permit, `<= 86400s` for Permit2) (`eip712_permit2_signing_policy.json`).",
+                "matched_token": "eip712-excessive-deadline",
+            })
+
+    def _check_operation_scalar(val_item: Any, loc_path: str) -> None:
+        op_num, op_bad = _parse_eip712_int(val_item)
+        is_safe_call = (not op_bad and op_num == 0) or (isinstance(val_item, str) and val_item.strip().lower() == "call")
+        if not is_safe_call:
+            findings.append({
+                "rule_id": "eip712-delegatecall-operation",
+                "severity": "CRITICAL",
+                "location": f"eip712:{loc_path}",
+                "summary": f"EIP-712 transaction specifies non-CALL `operation={val_item!r}` (e.g. `DELEGATECALL`/coerced/structured op), permitting arbitrary Safe/vault storage takeover.",
+                "remediation": "Restrict Safe/custody operations strictly to `operation: 0` (`CALL`) (`eth_safe_timelock_guard_policy.json`, `eip712_permit2_signing_policy.json`).",
+                "matched_token": "eip712-delegatecall-operation",
+            })
+
+    def _check_spender_scalar(val_item: Any, loc_path: str) -> None:
+        if not isinstance(val_item, str):
+            findings.append({
+                "rule_id": "eip712-untrusted-spender",
+                "severity": "HIGH",
+                "location": f"eip712:{loc_path}",
+                "summary": f"EIP-712 spender/target `{loc_path}` has non-string type `{type(val_item).__name__}` (fail-closed rejection).",
+                "remediation": "Specify a verified, pinned non-zero 20-byte contract address string (`eip712_permit2_signing_policy.json`).",
+                "matched_token": "eip712-untrusted-spender",
+            })
+            return
+        sp_s = val_item.strip()
+        if not _ETH_ADDR_RE.match(sp_s) or sp_s.lower() == _ETH_ZERO_ADDR:
+            findings.append({
+                "rule_id": "eip712-untrusted-spender",
+                "severity": "HIGH",
+                "location": f"eip712:{loc_path}",
+                "summary": f"EIP-712 spender/target `{loc_path}={sp_s!r}` is invalid or the zero address.",
+                "remediation": "Specify a verified, pinned non-zero spender contract address (`eip712_permit2_signing_policy.json`).",
+                "matched_token": "eip712-untrusted-spender",
+            })
+        elif norm_allowed_spenders is not None and sp_s.lower() not in norm_allowed_spenders:
+            findings.append({
+                "rule_id": "eip712-untrusted-spender",
+                "severity": "HIGH",
+                "location": f"eip712:{loc_path}",
+                "summary": f"EIP-712 spender/target `{sp_s}` is NOT in the pinned `allowed_spenders` allowlist.",
+                "remediation": "Sign permits exclusively for audited, allowlisted spender contracts (`eip712_permit2_signing_policy.json`).",
+                "matched_token": "eip712-untrusted-spender",
+            })
+
+    def _apply_recursive_list(val: Any, loc_path: str, scalar_fn: Any, *, reject_dict: bool = False, reject_empty_list: bool = False, depth: int = 0) -> None:
+        """Apply `scalar_fn` recursively across arbitrary nested lists (RT-B54-L2-H2)."""
+        if depth > _EIP712_MAX_DEPTH:
+            raise ValueError(f"EIP-712 nested list exceeds safety limit ({_EIP712_MAX_DEPTH}) at {loc_path}")
+        if isinstance(val, list):
+            if not val and reject_empty_list:
+                scalar_fn(None, loc_path)
+                return
+            for i_el, el in enumerate(val):
+                _apply_recursive_list(el, f"{loc_path}[{i_el}]", scalar_fn, reject_dict=reject_dict, reject_empty_list=reject_empty_list, depth=depth + 1)
+        elif isinstance(val, dict):
+            if reject_dict:
+                scalar_fn(val, loc_path)
+        else:
+            scalar_fn(val, loc_path)
+
+    def _walk_msg(node: Any, path: str, depth: int = 0) -> None:
+        if depth > _EIP712_MAX_DEPTH:
+            raise ValueError(f"EIP-712 message nesting exceeds safety limit ({_EIP712_MAX_DEPTH}) at {path}")
+        if node_budget[0] <= 0:
+            raise ValueError(f"EIP-712 message complexity exceeds safety cap ({_EIP712_MAX_NODES} nodes) at {path}")
+        node_budget[0] -= 1
+        if isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk_msg(item, f"{path}[{idx}]", depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        for k, v in node.items():
+            kl = k.lower()
+            cur_path = f"{path}.{k}"
+            # RT-B54-L2-H2: Flag ANY non-empty value on secret key fields (str, list, dict, int)!
+            if kl in _EIP712_SECRET_KEYS and ((isinstance(v, str) and v.strip()) or (not isinstance(v, str) and bool(v))):
+                findings.append({
+                    "rule_id": "eip712-embedded-secret-leak",
+                    "severity": "CRITICAL",
+                    "location": f"eip712:{cur_path}",
+                    "summary": f"EIP-712 message contains sensitive private-key/mnemonic field `{k}` — never place secrets inside signed payloads.",
+                    "remediation": "Purge payload immediately and rotate the exposed key material.",
+                    "matched_token": "psbt-xprv-leak",
+                })
+                continue
+            if isinstance(v, str) and "0xef0100" in v.lower():
+                findings.append({
+                    "rule_id": "eth-eip7702-delegation-custody-risk",
+                    "severity": "CRITICAL",
+                    "location": f"eip712:{cur_path}",
+                    "summary": f"EIP-712 field `{cur_path}` embeds EIP-7702 delegation indicator `0xef0100`.",
+                    "remediation": "Block EIP-7702 delegation indicators in custody signing workflows (`eip712_permit2_signing_policy.json`).",
+                    "matched_token": "eth-eip7702-delegation-custody-risk",
+                })
+            if kl in _EIP712_AMOUNT_KEYS:
+                _apply_recursive_list(v, cur_path, _check_amount_scalar)
+            elif kl in _EIP712_DEADLINE_KEYS:
+                _apply_recursive_list(v, cur_path, _check_deadline_scalar)
+            elif kl == "operation":
+                # RT-B54-L1-C4 & RT-B54-L2-H2: Fail-closed on dict, empty list, nested list, or non-0 scalar!
+                _apply_recursive_list(v, cur_path, _check_operation_scalar, reject_dict=True, reject_empty_list=True)
+            elif kl in ("approved", "approveall", "setapprovalforall"):
+                # RT-B54-L1-C4: Flag True, 1, "1", "0x1", "true", or any non-False truthy encoding!
+                is_explicit_false = (
+                    v is False
+                    or (isinstance(v, int) and not isinstance(v, bool) and v == 0)
+                    or (isinstance(v, str) and v.strip().lower() in {"false", "0", "0x0"})
+                )
+                if not is_explicit_false:
+                    findings.append({
+                        "rule_id": "eip712-set-approval-for-all",
+                        "severity": "CRITICAL",
+                        "location": f"eip712:{cur_path}",
+                        "summary": f"EIP-712 payload sets `{cur_path}={v!r}` granting blanket approval to an operator.",
+                        "remediation": "Forbid blanket `approved: true` operator grants (`eip712_permit2_signing_policy.json`).",
+                        "matched_token": "eip712-set-approval-for-all",
+                    })
+            elif kl in _EIP712_SPENDER_KEYS:
+                # RT-B54-L1-C4 & RT-B54-L2-H2: Fail-closed on non-string spenders (None, int, dict, nested/empty lists)!
+                _apply_recursive_list(v, cur_path, _check_spender_scalar, reject_dict=True, reject_empty_list=True)
+            if isinstance(v, (dict, list)):
+                _walk_msg(v, cur_path, depth + 1)
+
+    _walk_msg(message, "message")
+
+    sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for f in findings:
+        sev_counts[f["severity"]] = sev_counts.get(f["severity"], 0) + 1
+
+    if sev_counts["CRITICAL"] > 0:
+        verdict = "REJECT_CRITICAL_SIGNING_RISK"
+    elif sev_counts["HIGH"] > 0:
+        verdict = "HOLD_HIGH_RISK_REVIEW"
+    elif sev_counts["MEDIUM"] > 0:
+        verdict = "WARN_HARDEN_TYPED_DATA"
+    else:
+        verdict = "PASS_EIP712_POLICY"
+
+    return {
+        "epistemic_basis": {
+            "quantum_threshold": "PEER_REVIEWED (Google QAI / Stanford / EF arXiv:2603.28846)",
+            "signing_standard": "OFFICIAL_POLICY (EIP-712, EIP-2612, Permit2, Safe v1.4.1+, EIP-7702 Defense)",
+            "type_encoding": "VERIFIED_MATH (canonical EIP-712 encodeType & SHA-256 payload digest)",
+        },
+        "primary_type": primary_type,
+        "encode_type": encode_type,
+        "payload_sha256": payload_sha256,
+        "domain_chain_id": chain_id_val if not chain_id_bad else None,
+        "domain_verifying_contract": vc_raw if vc_valid else None,
+        "verdict": verdict,
+        "finding_count": len(findings),
+        "severity_counts": sev_counts,
+        "findings": findings,
+    }
+
+
+def audit_eip712_file(
+    path: Path,
+    *,
+    now_unix: Optional[int] = None,
+    max_deadline_seconds: int = 86_400,
+    allowed_spenders: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Read an offline EIP-712 JSON file fail-closed (symlink-safe, bounded, strict JSON) and audit it."""
+    p = Path(path)
+    reject_symlink_components(p)
+    raw = read_regular_file_bounded(p, max_bytes=MAX_CUSTODY_MANIFEST_BYTES)
+    data = strict_json_loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("EIP-712 JSON file must contain a top-level JSON object")
+    res = audit_eip712_payload(
+        data,
+        now_unix=now_unix,
+        max_deadline_seconds=max_deadline_seconds,
+        allowed_spenders=allowed_spenders,
+    )
+    res["source_file"] = p.name
+    return res
+
+
+def _split_top_level_args(expr: str) -> List[str]:
+    """Split a balanced-parenthesis comma-separated Miniscript argument list."""
+    args: List[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(expr):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Unbalanced ')' in Miniscript expression")
+        elif ch == "," and depth == 0:
+            args.append(expr[start:i].strip())
+            start = i + 1
+    if depth != 0:
+        raise ValueError("Unbalanced '(' in Miniscript expression")
+    tail = expr[start:].strip()
+    if tail or args:
+        args.append(tail)
+    return args
+
+
+_MINISCRIPT_MAX_PATHS = 256
+
+
+def _normalize_miniscript_key(raw_key: str) -> str:
+    """Normalize a Miniscript key expression to its canonical parent xpub/pubkey identity (RT-B54-L2-C2)."""
+    s = raw_key.strip()
+    # Strip optional `[fingerprint/path]` origin prefix
+    if s.startswith("[") and "]" in s:
+        s = s.split("]", 1)[1].strip()
+    # Strip trailing child derivation suffix (`/0/*`, `/1/*`, `/<0;1>/*`, etc.)
+    if "/" in s:
+        s = s.split("/", 1)[0].strip()
+    return s.lower() if re.match(r"\A[0-9a-fA-F]{64,130}\Z", s) else s
+
+
+def _dedup_and_bound_paths(paths: List[Tuple[frozenset, bool]]) -> List[Tuple[frozenset, bool]]:
+    """Deduplicate `(distinct_keys, has_csv)` paths and fail closed if exceeding `_MINISCRIPT_MAX_PATHS` (RT-B54-L2-C1)."""
+    uniq = list(dict.fromkeys(paths))
+    if len(uniq) > _MINISCRIPT_MAX_PATHS:
+        raise ValueError(f"Miniscript spend-path combinatorial complexity ({len(uniq)}) exceeds safety cap ({_MINISCRIPT_MAX_PATHS})")
+    return uniq
+
+
+def _eval_miniscript_paths(
+    expr: str,
+    *,
+    min_recovery_timelock_blocks: int,
+    older_values: List[int],
+    findings: List[Dict[str, Any]],
+    depth: int = 0,
+) -> List[Tuple[frozenset, bool]]:
+    """Parse a Miniscript expression recursively and return all minimal spend paths as `(distinct_keys_frozenset, has_valid_csv_timelock)`.
+
+    RT-B54-L1-C1, RT-B54-L2-C1 & RT-B54-L2-C2: Tracks distinct normalized signer identities across
+    `and_v`, `and_b`, `and_n`, `or_b`, `or_c`, `or_d`, `or_i`, `andor`, `thresh`, `multi`, `sortedmulti`,
+    `pk*`, `older`, and `after`, failing closed if combinatorial path count exceeds `_MINISCRIPT_MAX_PATHS`.
+    """
+    import itertools
+
+    if depth > 32:
+        raise ValueError("Miniscript expression nesting exceeds safety limit")
+    s = expr.strip()
+    # Strip Miniscript type-modifier prefixes (`a:`, `s:`, `c:`, `d:`, `v:`, `j:`, `n:`, `t:`, `l:`, `u:`)
+    s = _MINISCRIPT_WRAPPER_PREFIX_RE.sub("", s).strip()
+    if not s:
+        return [(frozenset(), False)]
+
+    m_call = re.match(r"\A([a-zA-Z0-9_]+)\((.*)\)\Z", s, re.DOTALL)
+    if not m_call:
+        return [(frozenset(), False)]
+    fn = m_call.group(1).lower()
+    inner = m_call.group(2).strip()
+    args = _split_top_level_args(inner)
+
+    if fn == "tr":
+        findings.append({
+            "rule_id": "btc-miniscript-taproot-keypath-exposed",
+            "severity": "HIGH",
+            "location": "miniscript:nested_tr",
+            "summary": "Miniscript contains nested Taproot `tr(...)` exposing x-only secp256k1 pubkey.",
+            "remediation": "Eliminate `tr(...)` and use hash-hidden `wsh(...)` (`btc_miniscript_vault_policy.yaml`).",
+            "matched_token": "btc-miniscript-taproot-keypath-exposed",
+        })
+        return [(frozenset(), False)]
+
+    if fn in ("pk", "pk_k", "pk_h", "pkh"):
+        k_norm = _normalize_miniscript_key(args[0]) if args else ""
+        if not k_norm:
+            return [(frozenset(), False)]
+        return [(frozenset({k_norm}), False)]
+
+    if fn in ("multi", "sortedmulti", "multi_a"):
+        if not args or not re.match(r"\A[0-9]+\Z", args[0]):
+            findings.append({
+                "rule_id": "btc-miniscript-weak-timelock-or-policy",
+                "severity": "HIGH",
+                "location": f"miniscript:{fn}",
+                "summary": f"Malformed Miniscript `{fn}(...)` threshold.",
+                "remediation": "Use valid `multi(k, ...)` or `sortedmulti(k, ...)` with `k >= 2` (`btc_miniscript_vault_policy.yaml`).",
+                "matched_token": "btc-miniscript-weak-timelock-or-policy",
+            })
+            return [(frozenset(), False)]
+        k_val = int(args[0])
+        raw_keys = args[1:]
+        n_keys = len(raw_keys)
+        if k_val < 1 or k_val > n_keys:
+            findings.append({
+                "rule_id": "btc-miniscript-weak-timelock-or-policy",
+                "severity": "CRITICAL",
+                "location": f"miniscript:{fn}",
+                "summary": f"Invalid Miniscript `{fn}({k_val}, ...)` threshold for {n_keys} keys.",
+                "remediation": "Set `2 <= k <= n` (`btc_miniscript_vault_policy.yaml`).",
+                "matched_token": "btc-miniscript-weak-timelock-or-policy",
+            })
+            return [(frozenset(), False)]
+        norm_keys = [_normalize_miniscript_key(rk) for rk in raw_keys]
+        uniq_keys = sorted(set(k for k in norm_keys if k))
+        if len(uniq_keys) < len(norm_keys):
+            findings.append({
+                "rule_id": "btc-miniscript-untimelocked-recovery",
+                "severity": "CRITICAL",
+                "location": f"miniscript:{fn}",
+                "summary": f"Miniscript `{fn}({k_val}, ...)` repeats duplicate signer pubkey(s) ({len(uniq_keys)} distinct of {len(norm_keys)}), collapsing multisig quorum.",
+                "remediation": "Use distinct independent hardware signer xpubs in every `multi`/`sortedmulti` clause (`btc_miniscript_vault_policy.yaml`).",
+                "matched_token": "btc-miniscript-untimelocked-recovery",
+            })
+        eff_k = min(k_val, len(uniq_keys))
+        if len(uniq_keys) > 12:
+            raise ValueError(f"Miniscript `{fn}` key count ({len(uniq_keys)}) exceeds analysis cap")
+        combos = [(frozenset(c), False) for c in itertools.combinations(uniq_keys, eff_k)]
+        return _dedup_and_bound_paths(combos)
+
+    if fn == "older":
+        tok = args[0] if args else ""
+        if not re.match(r"\A[0-9]{1,10}\Z", tok):
+            findings.append({
+                "rule_id": "btc-miniscript-weak-timelock-or-policy",
+                "severity": "HIGH",
+                "location": "miniscript:older",
+                "summary": f"Malformed Miniscript CSV timelock `older({tok})`.",
+                "remediation": f"Use valid integer BIP-68 CSV timelock `older(>={min_recovery_timelock_blocks})` (`btc_miniscript_vault_policy.yaml`).",
+                "matched_token": "btc-miniscript-weak-timelock-or-policy",
+            })
+            return [(frozenset(), False)]
+        n_val = int(tok)
+        older_values.append(n_val)
+        min_time_seconds = min_recovery_timelock_blocks * 600
+        if n_val <= 0 or n_val >= (1 << 31):
+            findings.append({
+                "rule_id": "btc-miniscript-weak-timelock-or-policy",
+                "severity": "CRITICAL",
+                "location": "miniscript:older",
+                "summary": f"Invalid BIP-68 CSV timelock `older({n_val})` (zero or disabled bit 31).",
+                "remediation": f"Enforce `older(>={min_recovery_timelock_blocks})` (~30 days minimum) (`btc_miniscript_vault_policy.yaml`).",
+                "matched_token": "btc-miniscript-weak-timelock-or-policy",
+            })
+            return [(frozenset(), False)]
+        if (n_val & 0x00400000) != 0:
+            units = n_val & 0xFFFF
+            if (n_val & ~0x0040FFFF) != 0 or (units * 512) < min_time_seconds:
+                findings.append({
+                    "rule_id": "btc-miniscript-weak-timelock-or-policy",
+                    "severity": "HIGH",
+                    "location": "miniscript:older",
+                    "summary": f"Time-based BIP-68 CSV `older({n_val})` ({units * 512}s) is below minimum recovery delay ({min_time_seconds}s) or sets reserved bits.",
+                    "remediation": f"Set height-based `older(>={min_recovery_timelock_blocks})` or time-based >= {min_time_seconds}s (`btc_miniscript_vault_policy.yaml`).",
+                    "matched_token": "btc-miniscript-weak-timelock-or-policy",
+                })
+                return [(frozenset(), False)]
+            return [(frozenset(), True)]
+        if n_val > 0xFFFF or n_val < min_recovery_timelock_blocks:
+            findings.append({
+                "rule_id": "btc-miniscript-weak-timelock-or-policy",
+                "severity": "HIGH",
+                "location": "miniscript:older",
+                "summary": f"Height-based BIP-68 CSV `older({n_val})` is below minimum recovery timelock ({min_recovery_timelock_blocks} blocks) or exceeds 65535.",
+                "remediation": f"Enforce `older(N)` with {min_recovery_timelock_blocks} <= N <= 52560 (`btc_miniscript_vault_policy.yaml`).",
+                "matched_token": "btc-miniscript-weak-timelock-or-policy",
+            })
+            return [(frozenset(), False)]
+        return [(frozenset(), True)]
+
+    if fn == "after":
+        tok = args[0] if args else ""
+        findings.append({
+            "rule_id": "btc-miniscript-weak-timelock-or-policy",
+            "severity": "HIGH",
+            "location": "miniscript:after",
+            "summary": f"Miniscript uses absolute locktime `after({tok})` instead of relative BIP-68 CSV `older(N)` (absolute locktimes expire permanently).",
+            "remediation": f"Replace `after(...)` with relative CSV `older(>={min_recovery_timelock_blocks})` (`btc_miniscript_vault_policy.yaml`).",
+            "matched_token": "btc-miniscript-weak-timelock-or-policy",
+        })
+        return [(frozenset(), False)]
+
+    if fn in ("and_v", "and_b", "and_n") and len(args) == 2:
+        p1 = _eval_miniscript_paths(args[0], min_recovery_timelock_blocks=min_recovery_timelock_blocks, older_values=older_values, findings=findings, depth=depth + 1)
+        p2 = _eval_miniscript_paths(args[1], min_recovery_timelock_blocks=min_recovery_timelock_blocks, older_values=older_values, findings=findings, depth=depth + 1)
+        if len(p1) * len(p2) > _MINISCRIPT_MAX_PATHS * 4:
+            raise ValueError("Miniscript `and_*` combinatorial path product exceeds safety cap")
+        combined = [(k1 | k2, t1 or t2) for k1, t1 in p1 for k2, t2 in p2]
+        return _dedup_and_bound_paths(combined)
+
+    if fn in ("or_b", "or_c", "or_d", "or_i") and len(args) == 2:
+        p1 = _eval_miniscript_paths(args[0], min_recovery_timelock_blocks=min_recovery_timelock_blocks, older_values=older_values, findings=findings, depth=depth + 1)
+        p2 = _eval_miniscript_paths(args[1], min_recovery_timelock_blocks=min_recovery_timelock_blocks, older_values=older_values, findings=findings, depth=depth + 1)
+        return _dedup_and_bound_paths(p1 + p2)
+
+    if fn == "andor" and len(args) == 3:
+        px = _eval_miniscript_paths(args[0], min_recovery_timelock_blocks=min_recovery_timelock_blocks, older_values=older_values, findings=findings, depth=depth + 1)
+        py = _eval_miniscript_paths(args[1], min_recovery_timelock_blocks=min_recovery_timelock_blocks, older_values=older_values, findings=findings, depth=depth + 1)
+        pz = _eval_miniscript_paths(args[2], min_recovery_timelock_blocks=min_recovery_timelock_blocks, older_values=older_values, findings=findings, depth=depth + 1)
+        if len(px) * len(py) > _MINISCRIPT_MAX_PATHS * 4:
+            raise ValueError("Miniscript `andor` combinatorial path product exceeds safety cap")
+        p_xy = [(kx | ky, tx or ty) for kx, tx in px for ky, ty in py]
+        return _dedup_and_bound_paths(p_xy + pz)
+
+    if fn == "thresh" and len(args) >= 2 and re.match(r"\A[0-9]+\Z", args[0]):
+        k_th = int(args[0])
+        subs = args[1:]
+        if k_th < 1 or k_th > len(subs):
+            findings.append({
+                "rule_id": "btc-miniscript-weak-timelock-or-policy",
+                "severity": "CRITICAL",
+                "location": "miniscript:thresh",
+                "summary": f"Invalid Miniscript `thresh({k_th}, ...)` over {len(subs)} sub-expressions.",
+                "remediation": "Use valid threshold `k >= 2` (`btc_miniscript_vault_policy.yaml`).",
+                "matched_token": "btc-miniscript-weak-timelock-or-policy",
+            })
+            return [(frozenset(), False)]
+        if len(subs) > 12:
+            raise ValueError(f"Miniscript `thresh` arity ({len(subs)}) exceeds analysis cap")
+        sub_paths = [
+            _eval_miniscript_paths(sub_e, min_recovery_timelock_blocks=min_recovery_timelock_blocks, older_values=older_values, findings=findings, depth=depth + 1)
+            for sub_e in subs
+        ]
+        # Exact k-combination union over distinct signer key sets (RT-B54-L2-C2)
+        out_th: List[Tuple[frozenset, bool]] = []
+        for idx_combo in itertools.combinations(range(len(subs)), k_th):
+            combo_lists = [sub_paths[i] for i in idx_combo]
+            for prod in itertools.product(*combo_lists):
+                union_keys = frozenset().union(*(p[0] for p in prod))
+                has_csv = any(p[1] for p in prod)
+                out_th.append((union_keys, has_csv))
+                if len(out_th) > _MINISCRIPT_MAX_PATHS * 4:
+                    raise ValueError("Miniscript `thresh` combinatorial path expansion exceeds safety cap")
+        return _dedup_and_bound_paths(out_th)
+
+    if fn in ("sha256", "hash256", "ripemd160", "hash160"):
+        return [(frozenset(), False)]
+
+    return [(frozenset(), False)]
+
+
+def audit_miniscript_vault_descriptor(
+    descriptor: str,
+    *,
+    min_recovery_timelock_blocks: int = 4320,
+) -> Dict[str, Any]:
+    """Audit a Bitcoin BIP-380/388 Miniscript emergency-timelock vault descriptor offline (fail-closed).
+
+    Enforces `wsh(...)` hash-hidden SegWit wrapper (rejecting Taproot `tr(...)`, nested `tr(...)`,
+    and bare `pk(...)`/`multi(...)`), exact BIP-380 `#checksum`, zero `xprv`/private key leaks,
+    mandatory hardened `[8-hex-fp/48'/...]` origin paths on every extended pubkey, and recursive
+    AST per-branch distinct-signer spend-path analysis rejecting duplicate keys, combinatorial
+    path-cap overflow, keyless paths, and any `< 2`-distinct-key spend path lacking a validated
+    BIP-68 CSV `older(N >= min_recovery_timelock_blocks)` on that exact branch.
+    """
+    if not isinstance(descriptor, str) or not descriptor.strip():
+        raise ValueError("Miniscript descriptor must be a non-empty string")
+    if len(descriptor) > 16_384:
+        raise ValueError("Miniscript descriptor exceeds 16 KiB safety limit")
+    if isinstance(min_recovery_timelock_blocks, bool) or not isinstance(min_recovery_timelock_blocks, int) or min_recovery_timelock_blocks < 1:
+        raise ValueError("min_recovery_timelock_blocks must be a positive integer")
+
+    findings: List[Dict[str, Any]] = []
+    raw_stripped = descriptor.strip()
+
+    # 1. Fail-closed private-key / xprv leak check (NEVER echo raw secret)
+    if _scan_bytes_for_xprv(raw_stripped.encode("utf-8", errors="ignore")) or bool(
+        re.search(r"\b(?:xprv|tprv|yprv|zprv|Yprv|Zprv|L[1-9A-HJ-NP-Za-km-z]{51}|K[1-9A-HJ-NP-Za-km-z]{51}|5[HJK][1-9A-HJ-NP-Za-km-z]{49})\b", raw_stripped)
+    ):
+        findings.append({
+            "rule_id": "sec-btc-extended-privkey",
+            "severity": "CRITICAL",
+            "location": "miniscript:descriptor",
+            "summary": "Miniscript descriptor embeds a Bitcoin private key (`xprv`/WIF) — catastrophic custody leak.",
+            "remediation": "Export strictly watch-only `xpub`/`Zpub` descriptors and rotate compromised seed immediately.",
+            "matched_token": "psbt-xprv-leak",
+        })
+
+    # 2. Exact BIP-380 checksum verification
+    csum_ok, body, provided_csum = descsum_verify(raw_stripped)
+    if not csum_ok:
+        findings.append({
+            "rule_id": "btc-descriptor-invalid-checksum",
+            "severity": "HIGH",
+            "location": "miniscript:checksum",
+            "summary": f"BIP-380 Miniscript descriptor checksum `{provided_csum!r}` is invalid or contains illegal characters.",
+            "remediation": "Re-export descriptor from verified hardware signer with exact 8-character BIP-380 `#checksum` (`btc_miniscript_vault_policy.yaml`).",
+            "matched_token": "btc-miniscript-weak-timelock-or-policy",
+        })
+    elif provided_csum is None:
+        findings.append({
+            "rule_id": "btc-descriptor-missing-checksum",
+            "severity": "MEDIUM",
+            "location": "miniscript:checksum",
+            "summary": "BIP-380 Miniscript descriptor omits mandatory 8-character `#checksum`.",
+            "remediation": "Append and verify the BIP-380 `#checksum` before registering the BIP-388 wallet policy.",
+            "matched_token": "btc-miniscript-weak-timelock-or-policy",
+        })
+
+    body_s = (body or raw_stripped).strip()
+    wrapper = "UNKNOWN"
+    inner_miniscript = ""
+    if body_s.startswith("wsh(") and body_s.endswith(")"):
+        wrapper = "wsh"
+        inner_miniscript = body_s[4:-1].strip()
+    elif body_s.startswith("tr("):
+        wrapper = "tr"
+        inner_miniscript = body_s[3:-1].strip() if body_s.endswith(")") else ""
+        findings.append({
+            "rule_id": "btc-miniscript-taproot-keypath-exposed",
+            "severity": "HIGH",
+            "location": "miniscript:wrapper",
+            "summary": "Miniscript vault uses Taproot `tr(...)` exposing an x-only secp256k1 key-path pubkey on-chain (arXiv:2603.28846).",
+            "remediation": "Use hash-hidden native SegWit `wsh(...)` for cold Miniscript vaults (and track BIP-360 P2MR) (`btc_miniscript_vault_policy.yaml`).",
+            "matched_token": "btc-miniscript-taproot-keypath-exposed",
+        })
+    elif body_s.startswith(("pk(", "multi(", "sortedmulti(", "combo(")):
+        wrapper = body_s.split("(", 1)[0]
+        findings.append({
+            "rule_id": "btc-descriptor-p2pk-or-combo",
+            "severity": "CRITICAL",
+            "location": "miniscript:wrapper",
+            "summary": f"Miniscript vault uses bare `{wrapper}(...)` exposing raw secp256k1 public key(s) directly in scriptPubKey.",
+            "remediation": "Wrap Miniscript policy inside hash-hidden `wsh(...)` (`btc_miniscript_vault_policy.yaml`).",
+            "matched_token": "btc-descriptor-p2pk-or-combo",
+        })
+    else:
+        findings.append({
+            "rule_id": "btc-miniscript-weak-timelock-or-policy",
+            "severity": "HIGH",
+            "location": "miniscript:wrapper",
+            "summary": "Miniscript descriptor does not use required `wsh(...)` SegWit script-hash wrapper.",
+            "remediation": "Restrict cold Miniscript vaults strictly to `wsh(...)` (`btc_miniscript_vault_policy.yaml`).",
+            "matched_token": "btc-miniscript-weak-timelock-or-policy",
+        })
+
+    # 3. RT-B54-L1-H6: Mandatory hardened `[8-hex-fp/<hardened-steps>]` origin prefix on EVERY xpub + malformed bracket check!
+    origins_checked = 0
+    unhardened_or_missing_origin = False
+    for m_br in _MINISCRIPT_BRACKET_RE.finditer(body_s):
+        origins_checked += 1
+        m_vo = _MINISCRIPT_VALID_ORIGIN_RE.match(m_br.group(1).strip())
+        if not m_vo:
+            unhardened_or_missing_origin = True
+            continue
+        path_steps = [s for s in m_vo.group(2).split("/") if s]
+        if not path_steps or any(not step.endswith(("'", "h", "H")) for step in path_steps):
+            unhardened_or_missing_origin = True
+    for m_ep in _MINISCRIPT_EXTPUB_RE.finditer(body_s):
+        tok_ep = m_ep.group(0)
+        if not tok_ep.startswith("["):
+            unhardened_or_missing_origin = True
+    if unhardened_or_missing_origin:
+        findings.append({
+            "rule_id": "btc-miniscript-unhardened-derivation",
+            "severity": "HIGH",
+            "location": "miniscript:derivation",
+            "summary": "Miniscript key expression omits `[8-hex-fingerprint/hardened-path]` origin or uses unhardened derivation steps.",
+            "remediation": "Require fully hardened BIP-48 origin paths (`[deadbeef/48'/0'/0'/2']xpub...`) on every signer (`btc_miniscript_vault_policy.yaml`).",
+            "matched_token": "btc-miniscript-unhardened-derivation",
+        })
+
+    # 4. RT-B54-L1-C1, RT-B54-L2-C1 & C2: Recursive AST distinct-signer per-branch spend-path & BIP-68 CSV `older(N)` verification!
+    older_values: List[int] = []
+    spend_paths: List[Tuple[frozenset, bool]] = []
+    if inner_miniscript:
+        try:
+            if wrapper == "tr":
+                tr_args = _split_top_level_args(inner_miniscript)
+                for tr_branch in tr_args[1:]:
+                    cleaned_br = tr_branch.strip()
+                    for sub_br in _split_top_level_args(cleaned_br.strip("{}")):
+                        if "(" in sub_br:
+                            spend_paths.extend(
+                                _eval_miniscript_paths(
+                                    sub_br,
+                                    min_recovery_timelock_blocks=min_recovery_timelock_blocks,
+                                    older_values=older_values,
+                                    findings=findings,
+                                )
+                            )
+            else:
+                spend_paths = _eval_miniscript_paths(
+                    inner_miniscript,
+                    min_recovery_timelock_blocks=min_recovery_timelock_blocks,
+                    older_values=older_values,
+                    findings=findings,
+                )
+        except ValueError as ms_exc:
+            findings.append({
+                "rule_id": "btc-miniscript-weak-timelock-or-policy",
+                "severity": "CRITICAL",
+                "location": "miniscript:ast",
+                "summary": f"Malformed or excessively complex Miniscript expression ({ms_exc}) — failing closed.",
+                "remediation": "Provide a balanced, bounded `wsh(...)` Miniscript expression (`btc_miniscript_vault_policy.yaml`).",
+                "matched_token": "btc-miniscript-weak-timelock-or-policy",
+            })
+
+    # Any keyless (0-key) path OR any <2-distinct-key spend path lacking a validated BIP-68 CSV `older(N)` on THAT exact branch is CRITICAL!
+    untimelocked_low_key_paths = [p for p in spend_paths if len(p[0]) < 1 or (len(p[0]) < 2 and not p[1])]
+    if wrapper == "wsh" and (not spend_paths or untimelocked_low_key_paths):
+        findings.append({
+            "rule_id": "btc-miniscript-untimelocked-recovery",
+            "severity": "CRITICAL",
+            "location": "miniscript:spend_path",
+            "summary": (
+                f"Miniscript vault permits a <2-distinct-key spend path without a validated BIP-68 CSV `older(>={min_recovery_timelock_blocks})` "
+                f"on that branch (min_distinct_keys={[len(p[0]) for p in spend_paths]!r}) — instant single-key or keyless takeover risk!"
+            ),
+            "remediation": f"Require `>= 2` distinct signers on active spend paths and gate every degraded recovery branch behind `and_v(v:pk(...),older({min_recovery_timelock_blocks}))` (`btc_miniscript_vault_policy.yaml`).",
+            "matched_token": "btc-miniscript-untimelocked-recovery",
+        })
+
+    sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for f in findings:
+        sev_counts[f["severity"]] = sev_counts.get(f["severity"], 0) + 1
+    if sev_counts["CRITICAL"] > 0:
+        verdict = "REJECT_CRITICAL_VAULT_RISK"
+    elif sev_counts["HIGH"] > 0:
+        verdict = "HOLD_HIGH_RISK_REVIEW"
+    elif sev_counts["MEDIUM"] > 0:
+        verdict = "WARN_HARDEN_DESCRIPTOR"
+    else:
+        verdict = "PASS_MINISCRIPT_VAULT_POLICY"
+
+    return {
+        "epistemic_basis": {
+            "quantum_threshold": "PEER_REVIEWED (arXiv:2603.28846)",
+            "descriptor_standard": "OFFICIAL_POLICY (BIP-380, BIP-388, BIP-68 CSV, BIP-360 P2MR)",
+            "checksum_math": "VERIFIED_MATH (exact BIP-380 GF(32) polymod checksum + distinct-signer Miniscript spend-path AST)",
+        },
+        "wrapper": wrapper,
+        "checksum_valid": csum_ok and (provided_csum is not None),
+        "origins_checked": origins_checked,
+        "older_timelocks": older_values,
+        "spend_paths": [{"min_keys": len(kset), "has_valid_csv_timelock": t} for kset, t in spend_paths],
+        "verdict": verdict,
+        "finding_count": len(findings),
+        "severity_counts": sev_counts,
+        "findings": findings,
+    }
+

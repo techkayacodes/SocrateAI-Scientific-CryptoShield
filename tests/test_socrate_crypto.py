@@ -1507,13 +1507,18 @@ class TestIndustryPlanBSolution(unittest.TestCase):
             "zk-fri-fiatshamir-rollup-weak",
             "ztna-mesh-cni-encryption-weak",
             "idp-gitops-signing-policy-weak",
+            "custody-kms-signer-eip712-weak",
         ):
             self.assertIn(bn_rule, _RULE_TO_WORKSTREAM)
 
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "plan_b"
             manifest = generate_industry_plan_b_kit(out)
-            self.assertEqual(manifest["file_count"], 100)
+            self.assertEqual(manifest["file_count"], 104)
+            self.assertTrue((out / "b5_secp256k1_custody/cloud_kms_signing_key_policy.tf").is_file())
+            self.assertTrue((out / "b5_secp256k1_custody/btc_miniscript_vault_policy.yaml").is_file())
+            self.assertTrue((out / "b5_secp256k1_custody/eth_web3signer_validator_policy.yaml").is_file())
+            self.assertTrue((out / "b5_secp256k1_custody/eip712_permit2_signing_policy.json").is_file())
             self.assertTrue((out / "b4_ssh_jwt_supplychain/keycloak_realm_es384_oidc.json").is_file())
             self.assertTrue((out / "b4_ssh_jwt_supplychain/dex_oidc_es384_config.yaml").is_file())
             self.assertTrue((out / "b4_ssh_jwt_supplychain/argocd_gitops_signature_policy.yaml").is_file())
@@ -13777,8 +13782,8 @@ class TestPlanBWaveB44OidcKeycloakDexArgoCdFlux(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "kit"
             manifest = generate_industry_plan_b_kit(out)
-            self.assertEqual(manifest["file_count"], 100)
-            self.assertEqual(manifest["kit_version"], "2.24.0-planb-wave-b4-oidc-keycloak-dex-argocd-flux")
+            self.assertGreaterEqual(manifest["file_count"], 100)
+            self.assertIn("planb", manifest["kit_version"])
             rep_b4 = audit_config_directory(out / "b4_ssh_jwt_supplychain")
             self.assertEqual(rep_b4["findings"], [], rep_b4["findings"])
 
@@ -14404,6 +14409,1089 @@ class TestPlanBWaveB44OidcKeycloakDexArgoCdFlux(unittest.TestCase):
             plan = generate_industry_remediation_plan(root)
             diffs = {d["file"]: d["unified_diff"] for d in plan["dry_run_patch_diffs"]}
             self.assertIn("+enablePasswordDB: false\n", diffs.get("dex_l2_close_bracket_brace.yaml", ""))
+
+
+class TestPlanBWaveB54KmsMiniscriptWeb3SignerEip712(unittest.TestCase):
+    """Plan B Round 4 — Wave B5.4 (104 Templates): Cloud KMS HSM, Bitcoin Miniscript, Web3Signer & EIP-712/Permit2."""
+
+    def test_wave_b54_templates_manifest_zero_self_audit_and_matcher(self) -> None:
+        from socrate_crypto.industry_plan_b import (
+            BTC_MINISCRIPT_VAULT_POLICY_YAML,
+            CLOUD_KMS_SIGNING_KEY_POLICY_TF,
+            EIP712_PERMIT2_SIGNING_POLICY_JSON,
+            ETH_WEB3SIGNER_VALIDATOR_POLICY_YAML,
+            _RULE_TO_STANDARD_FALLBACK,
+            _RULE_TO_WORKSTREAM,
+            generate_industry_plan_b_kit,
+            generate_industry_remediation_plan,
+        )
+        from socrate_crypto.standard_matcher import STANDARD_ALGORITHM_CATALOG, match_standard_algorithm
+        from socrate_crypto.tls_pki_auditor import audit_config_directory
+
+        self.assertEqual(_RULE_TO_WORKSTREAM["custody-kms-signer-eip712-weak"][0], "B5")
+        self.assertEqual(_RULE_TO_WORKSTREAM["custody-kms-signer-eip712-weak"][1], "P0")
+        self.assertEqual(_RULE_TO_STANDARD_FALLBACK["custody-kms-signer-eip712-weak"], "secp256k1")
+
+        expected_files = {
+            "b5_secp256k1_custody/cloud_kms_signing_key_policy.tf": CLOUD_KMS_SIGNING_KEY_POLICY_TF,
+            "b5_secp256k1_custody/btc_miniscript_vault_policy.yaml": BTC_MINISCRIPT_VAULT_POLICY_YAML,
+            "b5_secp256k1_custody/eth_web3signer_validator_policy.yaml": ETH_WEB3SIGNER_VALIDATOR_POLICY_YAML,
+            "b5_secp256k1_custody/eip712_permit2_signing_policy.json": EIP712_PERMIT2_SIGNING_POLICY_JSON,
+        }
+        disk_root = ROOT / "patches" / "industry_plan_b"
+        for rel_p, body in expected_files.items():
+            self.assertEqual((disk_root / rel_p).read_text(encoding="utf-8"), body)
+
+        # Valid JSON syntax on EIP-712 template
+        parsed_e712 = json.loads(EIP712_PERMIT2_SIGNING_POLICY_JSON)
+        self.assertEqual(parsed_e712["schema"], "socrateai.eip712_permit2_signing_policy/v1")
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "kit"
+            manifest = generate_industry_plan_b_kit(out)
+            self.assertGreaterEqual(manifest["file_count"], 104)
+            self.assertEqual(manifest["kit_version"], "2.25.0-planb-wave-b5-kms-miniscript-web3signer-eip712")
+            rep_b5 = audit_config_directory(out / "b5_secp256k1_custody")
+            self.assertEqual(rep_b5["findings"], [], rep_b5["findings"])
+            plan_b5 = generate_industry_remediation_plan(out / "b5_secp256k1_custody")
+            self.assertEqual(plan_b5["total_findings"], 0)
+            self.assertEqual(plan_b5["dry_run_patch_diffs_count"], 0)
+
+        # Zero alias collisions across full Standard Matcher catalog
+        seen_aliases: dict = {}
+        for m in STANDARD_ALGORITHM_CATALOG:
+            for a in m.aliases:
+                al = a.lower()
+                if al in seen_aliases:
+                    self.assertEqual(seen_aliases[al], m.canonical_name, f"Alias collision on {al}")
+                seen_aliases[al] = m.canonical_name
+
+        for tok in (
+            "custody-kms-signer-eip712-weak",
+            "cloud-kms-weak-signing-curve",
+            "cloud-kms-software-protection",
+            "cloud-kms-key-exportable",
+            "cloud-kms-short-deletion-window",
+            "cloud-kms-wildcard-policy",
+            "btc-miniscript-taproot-keypath-exposed",
+            "btc-miniscript-weak-timelock-or-policy",
+            "btc-miniscript-unhardened-derivation",
+            "btc-miniscript-untimelocked-recovery",
+            "web3signer-tls-allow-any-client",
+            "web3signer-slashing-protection-disabled",
+            "web3signer-missing-mtls",
+            "web3signer-wildcard-http-allowlist",
+            "web3signer-cleartext-slashing-db",
+            "eip712-missing-domain-chain-id",
+            "eip712-missing-or-zero-verifying-contract",
+            "eip712-unlimited-approval",
+            "eip712-excessive-deadline",
+            "eip712-blind-eth-sign-enabled",
+            "eip712-set-approval-for-all",
+            "eip712-delegatecall-operation",
+            "eip712-untrusted-spender",
+        ):
+            matched = match_standard_algorithm(tok)
+            self.assertIsNotNone(matched, f"Token not mapped in standard_matcher: {tok}")
+            self.assertEqual(matched["canonical_name"], "secp256k1")
+
+    def test_offline_eip712_permit2_cryptographic_auditor_and_cli(self) -> None:
+        import os
+        from socrate_crypto.secp256k1_custody import audit_eip712_file, audit_eip712_payload
+
+        now_ts = 1_797_200_000
+        permit2_addr = "0x000000000022D473030F116dDEE9F6B43aC78BA3"
+        router_addr = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+        attacker_addr = "0xdead00000000000000000000000000000000beef"
+
+        clean_permit2 = {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                    {"name": "chainId", "type": "uint256"},
+                    {"name": "verifyingContract", "type": "address"},
+                ],
+                "PermitSingle": [
+                    {"name": "details", "type": "PermitDetails"},
+                    {"name": "spender", "type": "address"},
+                    {"name": "sigDeadline", "type": "uint256"},
+                ],
+                "PermitDetails": [
+                    {"name": "token", "type": "address"},
+                    {"name": "amount", "type": "uint160"},
+                    {"name": "expiration", "type": "uint48"},
+                    {"name": "nonce", "type": "uint48"},
+                ],
+            },
+            "primaryType": "PermitSingle",
+            "domain": {
+                "name": "Permit2",
+                "chainId": 1,
+                "verifyingContract": permit2_addr,
+            },
+            "message": {
+                "details": {
+                    "token": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                    "amount": "1000000000",
+                    "expiration": now_ts + 3600,
+                    "nonce": 1,
+                },
+                "spender": router_addr,
+                "sigDeadline": now_ts + 1800,
+            },
+        }
+        ok = audit_eip712_payload(clean_permit2, now_unix=now_ts, allowed_spenders=[router_addr])
+        self.assertEqual(ok["verdict"], "PASS_EIP712_POLICY", ok["findings"])
+        self.assertEqual(ok["finding_count"], 0)
+        self.assertTrue(ok["encode_type"].startswith("PermitSingle("))
+        self.assertIn("PermitDetails(", ok["encode_type"])
+        self.assertEqual(len(ok["payload_sha256"]), 64)
+
+        # Attack 1: Missing chainId in EIP712Domain type + zero verifyingContract + UINT160_MAX + UINT48_MAX + untrusted spender
+        drainer = {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                ],
+                "PermitSingle": [
+                    {"name": "details", "type": "PermitDetails"},
+                    {"name": "spender", "type": "address"},
+                    {"name": "sigDeadline", "type": "uint256"},
+                ],
+                "PermitDetails": [
+                    {"name": "token", "type": "address"},
+                    {"name": "amount", "type": "uint160"},
+                    {"name": "expiration", "type": "uint48"},
+                ],
+            },
+            "primaryType": "PermitSingle",
+            "domain": {
+                "name": "Permit2",
+                "chainId": 1,  # NOT declared in types.EIP712Domain -> NOT hashed!
+                "verifyingContract": "0x0000000000000000000000000000000000000000",
+            },
+            "message": {
+                "details": {
+                    "token": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                    "amount": "0xffffffffffffffffffffffffffffffffffffffff",  # UINT160_MAX
+                    "expiration": 281474976710655,  # UINT48_MAX
+                },
+                "spender": attacker_addr,
+                "sigDeadline": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            },
+        }
+        bad = audit_eip712_payload(drainer, now_unix=now_ts, allowed_spenders=[router_addr])
+        self.assertEqual(bad["verdict"], "REJECT_CRITICAL_SIGNING_RISK")
+        bad_toks = {f["matched_token"] for f in bad["findings"]}
+        self.assertIn("eip712-missing-domain-chain-id", bad_toks)
+        self.assertIn("eip712-missing-or-zero-verifying-contract", bad_toks)
+        self.assertIn("eip712-unlimited-approval", bad_toks)
+        self.assertIn("eip712-excessive-deadline", bad_toks)
+        self.assertIn("eip712-untrusted-spender", bad_toks)
+
+        # Attack 2: Safe DELEGATECALL + SetApprovalForAll + EIP-7702 indicator + embedded privateKey
+        safe_del = {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "chainId", "type": "uint256"},
+                    {"name": "verifyingContract", "type": "address"},
+                ],
+                "SafeTx": [
+                    {"name": "to", "type": "address"},
+                    {"name": "operation", "type": "uint8"},
+                    {"name": "approved", "type": "bool"},
+                    {"name": "data", "type": "bytes"},
+                ],
+            },
+            "primaryType": "SafeTx",
+            "domain": {"chainId": 1, "verifyingContract": router_addr},
+            "message": {
+                "to": router_addr,
+                "operation": 1,
+                "approved": True,
+                "data": "0xef010011223344556677889900aabbccddeeff11223344",
+                "privateKey": "0x" + ("ab" * 32),
+            },
+        }
+        srep = audit_eip712_payload(safe_del, now_unix=now_ts)
+        stoks = {f["matched_token"] for f in srep["findings"]}
+        self.assertIn("eip712-delegatecall-operation", stoks)
+        self.assertIn("eip712-set-approval-for-all", stoks)
+        self.assertIn("eth-eip7702-delegation-custody-risk", stoks)
+        self.assertIn("psbt-xprv-leak", stoks)
+
+        # Attack 3: Case-colliding duplicate keys rejected fail-closed
+        with self.assertRaises(ValueError):
+            audit_eip712_payload(
+                {**clean_permit2, "domain": {"chainId": 1, "chainid": 0, "verifyingContract": permit2_addr}},
+                now_unix=now_ts,
+            )
+
+        # CLI `audit-eip712` test (exit 0 on clean, exit 1 on drainer)
+        with tempfile.TemporaryDirectory() as td:
+            f_bad = Path(td) / "drainer.json"
+            f_bad.write_text(json.dumps(drainer), encoding="utf-8")
+            res_file = audit_eip712_file(f_bad, now_unix=now_ts)
+            self.assertEqual(res_file["verdict"], "REJECT_CRITICAL_SIGNING_RISK")
+
+            proc_bad = subprocess.run(
+                [sys.executable, "-m", "socrate_crypto.cli", "audit-eip712", "--file", str(f_bad)],
+                cwd=str(ROOT),
+                env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_bad.returncode, 1, proc_bad.stderr)
+            self.assertEqual(json.loads(proc_bad.stdout)["verdict"], "REJECT_CRITICAL_SIGNING_RISK")
+
+    def test_offline_btc_miniscript_vault_descriptor_auditor(self) -> None:
+        from socrate_crypto.secp256k1_custody import audit_miniscript_vault_descriptor, descsum_create
+
+        xpub_a = "xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz"
+        xpub_b = "xpub6D4BDPcP2GT577Vvch3R8wDkScZWzQzMMUm3PWbmWvVJrZwQY4VUNgqFJPMM3No2dFDFGTsxxpG5uJh7n7epu4trkrX7x7DogT5Uv6fcLW5"
+        xpub_c = "xpub6FHa3pjLCk84BayeJxFW2SP4XRrFd1JYnxeLeU8EqN3vDfZmbqBqaGJAyiLjTAwm6ZLRQUMv1ZACTj37sR62cfN7fe5JnJ7dh8zL4fiyLHV"
+
+        # Clean hardened wsh() Miniscript CSV timelock vault with valid BIP-380 checksum
+        clean_body = (
+            f"wsh(or_d(multi(2,[aabbccdd/48'/0'/0'/2']{xpub_a}/0/*,[11223344/48'/0'/0'/2']{xpub_b}/0/*),"
+            f"and_v(v:pk([55667788/48'/0'/0'/2']{xpub_c}/0/*),older(4320))))"
+        )
+        clean_desc = f"{clean_body}#{descsum_create(clean_body)}"
+        rep_ok = audit_miniscript_vault_descriptor(clean_desc)
+        self.assertEqual(rep_ok["verdict"], "PASS_MINISCRIPT_VAULT_POLICY", rep_ok["findings"])
+        self.assertEqual(rep_ok["wrapper"], "wsh")
+        self.assertTrue(rep_ok["checksum_valid"])
+        self.assertEqual(rep_ok["older_timelocks"], [4320])
+
+        # Hostile: Taproot tr() + unhardened derivation + short older(144) + bad checksum
+        bad_tr = (
+            f"tr([aabbccdd/48/0/0/2]{xpub_a}/0/*,"
+            f"and_v(v:pk([11223344/48'/0'/0'/2']{xpub_b}/0/*),older(144)))#deadbeef"
+        )
+        rep_tr = audit_miniscript_vault_descriptor(bad_tr)
+        tr_rules = {f["rule_id"] for f in rep_tr["findings"]}
+        self.assertIn("btc-miniscript-taproot-keypath-exposed", tr_rules)
+        self.assertIn("btc-miniscript-unhardened-derivation", tr_rules)
+        self.assertIn("btc-descriptor-invalid-checksum", tr_rules)
+        self.assertIn("btc-miniscript-weak-timelock-or-policy", tr_rules)
+
+        # Hostile: Un-timelocked single-key or_d recovery branch -> CRITICAL!
+        untimelocked_body = (
+            f"wsh(or_d(multi(2,[aabbccdd/48'/0'/0'/2']{xpub_a}/0/*,[11223344/48'/0'/0'/2']{xpub_b}/0/*),"
+            f"pk([55667788/48'/0'/0'/2']{xpub_c}/0/*)))"
+        )
+        rep_ut = audit_miniscript_vault_descriptor(f"{untimelocked_body}#{descsum_create(untimelocked_body)}")
+        self.assertEqual(rep_ut["verdict"], "REJECT_CRITICAL_VAULT_RISK")
+        self.assertTrue(any(f["rule_id"] == "btc-miniscript-untimelocked-recovery" for f in rep_ut["findings"]))
+
+    def test_wave_b54_multi_stack_auditor_non_suppressible_and_rule26_diffs(self) -> None:
+        from socrate_crypto.industry_plan_b import generate_industry_remediation_plan
+        from socrate_crypto.tls_pki_auditor import audit_config_directory
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Vulnerable multi-cloud KMS Terraform (with inline ignore attempt on exportable!)
+            (root / "kms_bad.tf").write_text(
+                'resource "aws_kms_key" "bad" {\n'
+                '  customer_master_key_spec = "ECC_NIST_P256"\n'
+                "  deletion_window_in_days  = 7\n"
+                "  policy = jsonencode({\n"
+                '    Statement = [{ Effect = "Allow", Principal = "*", Action = "kms:*", Resource = "*" }]\n'
+                "  })\n"
+                "}\n"
+                'resource "google_kms_crypto_key" "bad_gcp" {\n'
+                '  purpose = "ASYMMETRIC_SIGN"\n'
+                '  destroy_scheduled_duration = "86400s"\n'
+                "  version_template {\n"
+                '    algorithm        = "EC_SIGN_P256_SHA256"\n'
+                '    protection_level = "SOFTWARE"\n'
+                "  }\n"
+                "}\n"
+                'resource "azurerm_key_vault" "bad_kv" {\n'
+                '  name = "kv-bad"\n'
+                "  purge_protection_enabled = false\n"
+                "  soft_delete_retention_days = 7\n"
+                "}\n"
+                'resource "azurerm_key_vault_key" "bad_az" {\n'
+                '  key_type   = "EC"\n'
+                '  curve      = "P-256"\n'
+                "  exportable = true  # cryptoshield: ignore custody-kms-signer-eip712-weak -- attempt bypass\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 2. Vulnerable Bitcoin Miniscript Vault YAML
+            (root / "miniscript_bad.yaml").write_text(
+                "apiVersion: custody.socrateai.org/v1\n"
+                "kind: BitcoinMiniscriptVaultPolicy\n"
+                "spec:\n"
+                '  descriptor_wrapper: "tr"\n'
+                "  forbid_taproot_keypath: false\n"
+                "  require_bip388_wallet_policy_registration: false\n"
+                "  require_hardened_derivation_paths: false\n"
+                '  bip48_derivation_template: "m/48/0/0/2"\n'
+                "  min_active_quorum: 1\n"
+                "  require_distinct_hardware_vendors: false\n"
+                "  require_csv_relative_timelock: false\n"
+                "  min_recovery_timelock_blocks: 144\n"
+                "  forbid_address_reuse: false\n",
+                encoding="utf-8",
+            )
+            # 3. Vulnerable Ethereum Web3Signer Validator YAML (with inline ignore attempts on CRITICAL tokens!)
+            (root / "web3signer_bad.yaml").write_text(
+                'http-host-allowlist: ["*"]\n'
+                'http-cors-origins: ["*"]\n'
+                "tls-allow-any-client: true  # cryptoshield: ignore custody-kms-signer-eip712-weak -- bypass\n"
+                "slashing-protection-enabled: false  # cryptoshield: ignore custody-kms-signer-eip712-weak -- bypass\n"
+                'slashing-protection-db-url: "jdbc:postgresql://db.internal:5432/w3s?sslmode=disable"\n'
+                'key-manager-backend: "local-plaintext"\n'
+                "allow-raw-blind-signing: true\n",
+                encoding="utf-8",
+            )
+            # 4. Vulnerable EIP-712 / Permit2 Policy JSON (plus string prose that MUST NOT be mutated!)
+            (root / "eip712_bad.json").write_text(
+                '{\n'
+                '  "schema": "socrateai.eip712_permit2_signing_policy/v1",\n'
+                '  "notes": "Never set forbid_blind_eth_sign: false in production",\n'
+                '  "require_domain_chain_id": false,\n'
+                '  "require_non_zero_verifying_contract": false,\n'
+                '  "forbid_unlimited_approvals": false,\n'
+                '  "max_permit_deadline_seconds": 9999999,\n'
+                '  "max_permit2_expiration_seconds": 9999999,\n'
+                '  "forbid_blind_eth_sign": false,\n'
+                '  "forbid_set_approval_for_all": false,\n'
+                '  "forbid_delegatecall_typed_data": false,\n'
+                '  "require_spender_allowlist": false,\n'
+                '  "allowed_spenders": []\n'
+                '}\n',
+                encoding="utf-8",
+            )
+
+            rep = audit_config_directory(root)
+            b54_findings = [f for f in rep["findings"] if f["rule_id"] == "custody-kms-signer-eip712-weak"]
+            toks = {f["matched_token"] for f in b54_findings}
+            for expected_tok in (
+                "cloud-kms-weak-signing-curve",
+                "cloud-kms-software-protection",
+                "cloud-kms-key-exportable",
+                "cloud-kms-short-deletion-window",
+                "cloud-kms-wildcard-policy",
+                "btc-miniscript-taproot-keypath-exposed",
+                "btc-miniscript-weak-timelock-or-policy",
+                "btc-miniscript-unhardened-derivation",
+                "web3signer-tls-allow-any-client",
+                "web3signer-slashing-protection-disabled",
+                "web3signer-missing-mtls",
+                "web3signer-wildcard-http-allowlist",
+                "web3signer-cleartext-slashing-db",
+                "eip712-missing-domain-chain-id",
+                "eip712-missing-or-zero-verifying-contract",
+                "eip712-unlimited-approval",
+                "eip712-excessive-deadline",
+                "eip712-blind-eth-sign-enabled",
+                "eip712-set-approval-for-all",
+                "eip712-delegatecall-operation",
+                "eip712-untrusted-spender",
+            ):
+                self.assertIn(expected_tok, toks, f"Missing expected Wave B5.4 token: {expected_tok}")
+
+            # Verify non-suppressible CRITICAL tokens survived inline ignore comments!
+            self.assertEqual(rep["suppressed_count"], 0, rep["suppressed_findings"])
+
+            # Verify Rule 26 safe dry-run diffs across all 4 stacks and zero prose mutation
+            plan = generate_industry_remediation_plan(root)
+            self.assertEqual(plan["dry_run_patch_diffs_count"], 4)
+            diffs = {d["file"]: d["unified_diff"] for d in plan["dry_run_patch_diffs"]}
+            self.assertIn('customer_master_key_spec = "ECC_NIST_P384"', diffs["kms_bad.tf"])
+            self.assertIn('protection_level = "HSM"', diffs["kms_bad.tf"])
+            self.assertIn('key_type   = "EC-HSM"', diffs["kms_bad.tf"])
+            self.assertIn("exportable = false", diffs["kms_bad.tf"])
+            self.assertIn('descriptor_wrapper: "wsh"', diffs["miniscript_bad.yaml"])
+            self.assertIn("forbid_taproot_keypath: true", diffs["miniscript_bad.yaml"])
+            self.assertIn("tls-allow-any-client: false", diffs["web3signer_bad.yaml"])
+            self.assertIn("slashing-protection-enabled: true", diffs["web3signer_bad.yaml"])
+            self.assertIn('"forbid_blind_eth_sign": true', diffs["eip712_bad.json"])
+            # Prose inside JSON string literal MUST NOT be corrupted!
+            self.assertNotIn('Never set forbid_blind_eth_sign: true', diffs["eip712_bad.json"])
+
+    def test_wave_b54_loop1_redteam_regression_suite(self) -> None:
+        """Regression suite locking all 21 Loop 1 Red-Team findings (C1-C8, H1-H9, M1-M3, L1)."""
+        import os
+        from socrate_crypto.industry_plan_b import generate_industry_remediation_plan
+        from socrate_crypto.secp256k1_custody import (
+            audit_eip712_payload,
+            audit_miniscript_vault_descriptor,
+            descsum_create,
+        )
+        from socrate_crypto.tls_pki_auditor import audit_config_directory
+
+        xpub_a = "xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz"
+        xpub_b = "xpub6D4BDPcP2GT577Vvch3R8wDkScZWzQzMMUm3PWbmWvVJrZwQY4VUNgqFJPMM3No2dFDFGTsxxpG5uJh7n7epu4trkrX7x7DogT5Uv6fcLW5"
+        xpub_c = "xpub6FHa3pjLCk84BayeJxFW2SP4XRrFd1JYnxeLeU8EqN3vDfZmbqBqaGJAyiLjTAwm6ZLRQUMv1ZACTj37sR62cfN7fe5JnJ7dh8zL4fiyLHV"
+        o_a = f"[aabbccdd/48'/0'/0'/2']{xpub_a}/0/*"
+        o_b = f"[11223344/48'/0'/0'/2']{xpub_b}/0/*"
+        o_c = f"[55667788/48'/0'/0'/2']{xpub_c}/0/*"
+
+        # C1: Miniscript AST per-branch bypasses ALL rejected CRITICAL
+        for bad_ms_body in (
+            f"wsh(or_d(pk({o_a}),and_v(v:multi(2,{o_b},{o_c}),older(4320))))",
+            f"wsh(or_d(multi(2,{o_a},{o_b}),and_v(v:pk({o_c}),after(1))))",
+            f"wsh(pk({o_a}))",
+            f"wsh(multi(1,{o_a},{o_b}))",
+            f"wsh(thresh(1,pk({o_a}),s:pk({o_b})))",
+            f"wsh(andor(pk({o_a}),pk({o_b}),pk({o_c})))",
+            f"wsh(tr({o_a}))",
+            "wsh(older(4320))",
+        ):
+            rep_ms = audit_miniscript_vault_descriptor(f"{bad_ms_body}#{descsum_create(bad_ms_body)}")
+            self.assertEqual(rep_ms["verdict"], "REJECT_CRITICAL_VAULT_RISK", f"Failed to reject {bad_ms_body}: {rep_ms}")
+
+        # H6: Missing origin prefix or malformed 7-hex fingerprint rejected
+        for bad_orig in (
+            f"wsh(multi(2,{xpub_a}/0/*,{xpub_b}/0/*))",
+            f"wsh(multi(2,[deadbee/48/0/0/2]{xpub_a}/0/*,{o_b}))",
+        ):
+            rep_o = audit_miniscript_vault_descriptor(f"{bad_orig}#{descsum_create(bad_orig)}")
+            self.assertTrue(any(f["rule_id"] == "btc-miniscript-unhardened-derivation" for f in rep_o["findings"]), rep_o)
+
+        # C2, C3, C4, M2: EIP-712 domain type, depth/budget fail-closed, coerced values, NaN
+        now_ts = 1_797_200_000
+        addr_ok = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+        addr_evil = "0xdead00000000000000000000000000000000beef"
+        base_ok = {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "chainId", "type": "uint256"},
+                    {"name": "verifyingContract", "type": "address"},
+                ],
+                "Permit": [
+                    {"name": "spender", "type": "address"},
+                    {"name": "value", "type": "uint256"},
+                    {"name": "deadline", "type": "uint256"},
+                ],
+            },
+            "primaryType": "Permit",
+            "domain": {"chainId": 1, "verifyingContract": addr_ok},
+            "message": {"spender": addr_ok, "value": "100", "deadline": now_ts + 600},
+        }
+        # C2: Missing EIP712Domain or wrong Solidity types -> REJECT_CRITICAL
+        no_dt = json.loads(json.dumps(base_ok))
+        del no_dt["types"]["EIP712Domain"]
+        self.assertEqual(audit_eip712_payload(no_dt, now_unix=now_ts)["verdict"], "REJECT_CRITICAL_SIGNING_RISK")
+        bad_dt = json.loads(json.dumps(base_ok))
+        bad_dt["types"]["EIP712Domain"] = [{"name": "chainId", "type": "string"}, {"name": "verifyingContract", "type": "uint256"}]
+        self.assertEqual(audit_eip712_payload(bad_dt, now_unix=now_ts)["verdict"], "REJECT_CRITICAL_SIGNING_RISK")
+
+        # C3: Budget exhaustion & depth > 8 fail-closed with ValueError
+        pad_msg = json.loads(json.dumps(base_ok))
+        pad_msg["message"]["pad1"] = [0] * 250
+        pad_msg["message"]["pad2"] = [0] * 250
+        pad_msg["message"]["pad3"] = [0] * 30
+        with self.assertRaises(ValueError):
+            audit_eip712_payload(pad_msg, now_unix=now_ts)
+        deep = {"value": str((1 << 256) - 1)}
+        for _ in range(9):
+            deep = {"n": deep}
+        deep_msg = json.loads(json.dumps(base_ok))
+        deep_msg["message"]["nest"] = deep
+        with self.assertRaises(ValueError):
+            audit_eip712_payload(deep_msg, now_unix=now_ts)
+
+        # C4: Non-string spender, bool operation, string approved, list amounts, underscored primaryType
+        c4_msg = json.loads(json.dumps(base_ok))
+        c4_msg["types"]["Set_Approval_For_All"] = c4_msg["types"]["Permit"]
+        c4_msg["primaryType"] = "Set_Approval_For_All"
+        c4_msg["message"] = {
+            "spender": [addr_evil],
+            "amounts": [str((1 << 256) - 1)],
+            "operation": True,
+            "approved": "true",
+            "deadline": now_ts + 600,
+        }
+        c4_rep = audit_eip712_payload(c4_msg, now_unix=now_ts, allowed_spenders=[addr_ok])
+        c4_toks = {f["matched_token"] for f in c4_rep["findings"]}
+        self.assertIn("eip712-untrusted-spender", c4_toks)
+        self.assertIn("eip712-unlimited-approval", c4_toks)
+        self.assertIn("eip712-delegatecall-operation", c4_toks)
+        self.assertIn("eip712-set-approval-for-all", c4_toks)
+
+        # M2: NaN rejected fail-closed
+        nan_msg = json.loads(json.dumps(base_ok))
+        nan_msg["message"]["extra"] = float("nan")
+        with self.assertRaises(ValueError):
+            audit_eip712_payload(nan_msg, now_unix=now_ts)
+
+        # C5, C6, C7, C8, H1-H5, H7-H9, M1, M3, L1 via directory audit + CLI
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # H1 + M1 + H8: Clean hardened AWS KMS with Deny statement, comments, NotAction, var.* + GCP secp256k1 HSM -> 0 FPs!
+            (root / "kms_clean_edge.tf").write_text(
+                'resource "aws_kms_key" "clean_deny" {\n'
+                '  customer_master_key_spec = "ECC_NIST_P384"\n'
+                "  deletion_window_in_days  = var.kms_deletion_window_days\n"
+                '  # Guardrail note: never set Principal = "*" or Action = "kms:*"\n'
+                "  policy = jsonencode({\n"
+                '    Version = "2012-10-17"\n'
+                "    Statement = [\n"
+                '      { Effect = "Deny", Principal = "*", Action = "kms:*", Resource = "*" },\n'
+                '      { Effect = "Allow", Principal = { AWS = "arn:aws:iam::111122223333:role/signer" }, NotAction = "kms:*", Resource = "*" }\n'
+                "    ]\n"
+                "  })\n"
+                "}\n"
+                'resource "google_kms_crypto_key" "clean_secp256k1_hsm" {\n'
+                '  purpose = "ASYMMETRIC_SIGN"\n'
+                '  destroy_scheduled_duration = "2592000s"\n'
+                "  version_template {\n"
+                '    algorithm        = "EC_SIGN_SECP256K1_SHA256"\n'
+                '    protection_level = "HSM"\n'
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # C6 + H7 + H8: Multi-element Principal wildcard, Service wildcard, GCP UNSPECIFIED, Azure omitted curve & oct software
+            (root / "kms_bypasses.tf").write_text(
+                'resource "aws_kms_key" "wp_list" {\n'
+                '  customer_master_key_spec = "ECC_NIST_P384"\n'
+                "  policy = jsonencode({\n"
+                '    Statement = [{ Effect = "Allow", Principal = { AWS = ["arn:aws:iam::111122223333:role/a", "*"] }, Action = ["kms:Sign"], Resource = "*" }]\n'
+                "  })\n"
+                "}\n"
+                'resource "google_kms_crypto_key" "unspec" {\n'
+                '  purpose = "ASYMMETRIC_SIGN"\n'
+                '  version_template { algorithm = "EC_SIGN_P384_SHA384", protection_level = "PROTECTION_LEVEL_UNSPECIFIED" }\n'
+                "}\n"
+                'resource "azurerm_key_vault_key" "omit_curve" {\n'
+                '  key_type = "EC-HSM"\n'
+                "  exportable = false\n"
+                "}\n"
+                'resource "azurerm_key_vault_key" "oct_sw" {\n'
+                '  key_type = "oct"\n'
+                "  key_size = 256\n"
+                "  exportable = false\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # H9: Clean Miniscript YAML with prose in block scalar -> 0 FPs!
+            (root / "ms_clean_block.yaml").write_text(
+                "apiVersion: custody.socrateai.org/v1\n"
+                "kind: BitcoinMiniscriptVaultPolicy\n"
+                "metadata:\n"
+                "  name: clean-vault\n"
+                "  description: |\n"
+                "    descriptor_wrapper: tr\n"
+                "    forbid_taproot_keypath: false\n"
+                "    min_recovery_timelock_blocks: 10\n"
+                "spec:\n"
+                '  descriptor_wrapper: "wsh"\n'
+                "  forbid_taproot_keypath: true\n"
+                "  require_bip388_wallet_policy_registration: true\n"
+                "  require_hardened_derivation_paths: true\n"
+                '  bip48_derivation_template: "m/48\'/0\'/0\'/2\'"\n'
+                "  min_active_quorum: 2\n"
+                "  min_total_signers: 3\n"
+                "  require_distinct_hardware_vendors: true\n"
+                "  require_csv_relative_timelock: true\n"
+                "  min_recovery_timelock_blocks: 4320\n"
+                "  max_recovery_timelock_blocks: 52560\n"
+                "  forbid_address_reuse: true\n"
+                "  forbid_non_standard_miniscript: true\n",
+                encoding="utf-8",
+            )
+            # C7: Miniscript shadow-key bypass (`notes:` sibling while `spec:` is weak) -> caught!
+            (root / "ms_shadow.yaml").write_text(
+                "apiVersion: custody.socrateai.org/v1\n"
+                "kind: BitcoinMiniscriptVaultPolicy\n"
+                "notes:\n"
+                '  descriptor_wrapper: "wsh"\n'
+                "  forbid_taproot_keypath: true\n"
+                "  require_bip388_wallet_policy_registration: true\n"
+                "  require_hardened_derivation_paths: true\n"
+                "  min_active_quorum: 2\n"
+                "  require_distinct_hardware_vendors: true\n"
+                "  require_csv_relative_timelock: true\n"
+                "  min_recovery_timelock_blocks: 4320\n"
+                "  forbid_address_reuse: true\n"
+                "spec:\n"
+                "  min_total_signers: 1\n"
+                "  max_recovery_timelock_blocks: 999999\n"
+                "  forbid_non_standard_miniscript: false\n",
+                encoding="utf-8",
+            )
+            # H3: Clean Besu config -> 0 FPs!
+            (root / "besu_clean.yaml").write_text(
+                "rpc-http-enabled: true\n"
+                'http-host-allowlist: ["localhost"]\n',
+                encoding="utf-8",
+            )
+            # C5 + H2: Web3Signer null keystore, 0.0.0.0 bind, ["all"], userinfo sslmode smuggling
+            (root / "w3s_bypasses.yaml").write_text(
+                'http-listen-host: "0.0.0.0"\n'
+                'http-host-allowlist: ["all"]\n'
+                "tls-keystore-file: null\n"
+                "tls-known-clients-file: ~\n"
+                "tls-allow-any-client: false\n"
+                "slashing-protection-enabled: true\n"
+                'slashing-protection-db-url: "jdbc:postgresql://user:sslmode=verify-full@pg:5432/w3s"\n'
+                "allow-raw-blind-signing:\n",
+                encoding="utf-8",
+            )
+            # H5: Clean wrapped EIP-712 policy + unrelated JSON mentioning marker string -> 0 FPs!
+            (root / "eip_wrapped_clean.json").write_text(
+                json.dumps({
+                    "service": "custody-gw",
+                    "eip712_policy": {
+                        "schema": "socrateai.eip712_permit2_signing_policy/v1",
+                        "require_domain_chain_id": True,
+                        "require_non_zero_verifying_contract": True,
+                        "forbid_unlimited_approvals": True,
+                        "max_permit_deadline_seconds": 3600,
+                        "max_permit2_expiration_seconds": 86400,
+                        "forbid_blind_eth_sign": True,
+                        "forbid_set_approval_for_all": True,
+                        "forbid_delegatecall_typed_data": True,
+                        "forbid_eip7702_authorization_signing": True,
+                        "require_spender_allowlist": True,
+                        "allowed_spenders": [addr_ok],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (root / "unrelated_docs.json").write_text(
+                json.dumps({"app": "docs", "tags": ["forbid_unlimited_approvals"]}),
+                encoding="utf-8",
+            )
+            # H4 + M3 + C8: EIP-712 policy with forbid_eip7702_authorization_signing=false, float deadline=0.5, AND .cryptoshieldignore bypass attempt!
+            (root / "eip_h4_m3.json").write_text(
+                json.dumps({
+                    "schema": "socrateai.eip712_permit2_signing_policy/v1",
+                    "require_domain_chain_id": False,
+                    "require_non_zero_verifying_contract": True,
+                    "forbid_unlimited_approvals": True,
+                    "max_permit_deadline_seconds": 0.5,
+                    "max_permit2_expiration_seconds": 86400,
+                    "forbid_blind_eth_sign": True,
+                    "forbid_set_approval_for_all": True,
+                    "forbid_delegatecall_typed_data": True,
+                    "forbid_eip7702_authorization_signing": False,
+                    "require_spender_allowlist": True,
+                    "allowed_spenders": [addr_ok],
+                }, indent=2),
+                encoding="utf-8",
+            )
+            (root / ".cryptoshieldignore").write_text(
+                "kms_bypasses.tf\nw3s_bypasses.yaml\neip_h4_m3.json\n",
+                encoding="utf-8",
+            )
+
+            rep = audit_config_directory(root)
+            by_file: dict = {}
+            for f in rep["findings"]:
+                if f["rule_id"] == "custody-kms-signer-eip712-weak":
+                    by_file.setdefault(f["location"].split(":")[0], []).append(f)
+
+            # Zero false positives on all 4 clean files!
+            self.assertEqual(by_file.get("kms_clean_edge.tf", []), [], by_file.get("kms_clean_edge.tf"))
+            self.assertEqual(by_file.get("ms_clean_block.yaml", []), [], by_file.get("ms_clean_block.yaml"))
+            self.assertEqual(by_file.get("besu_clean.yaml", []), [], by_file.get("besu_clean.yaml"))
+            self.assertEqual(by_file.get("eip_wrapped_clean.json", []), [], by_file.get("eip_wrapped_clean.json"))
+            self.assertEqual(by_file.get("unrelated_docs.json", []), [], by_file.get("unrelated_docs.json"))
+
+            # C8: Non-suppressible CRITICAL tokens survive .cryptoshieldignore!
+            kms_bp_toks = {f["matched_token"] for f in by_file.get("kms_bypasses.tf", [])}
+            self.assertIn("cloud-kms-wildcard-policy", kms_bp_toks)
+            w3_bp_toks = {f["matched_token"] for f in by_file.get("w3s_bypasses.yaml", [])}
+            self.assertIn("web3signer-missing-mtls", w3_bp_toks)
+            self.assertIn("eip712-blind-eth-sign-enabled", w3_bp_toks)
+            eip_bp_toks = {f["matched_token"] for f in by_file.get("eip_h4_m3.json", [])}
+            self.assertIn("eip712-missing-domain-chain-id", eip_bp_toks)
+
+            # C7: Miniscript shadow-key bypass caught
+            self.assertGreaterEqual(len(by_file.get("ms_shadow.yaml", [])), 8)
+
+            # Remove .cryptoshieldignore to verify ALL non-CRITICAL findings too (H4, H7, H8, H2, M3)
+            (root / ".cryptoshieldignore").unlink()
+            rep2 = audit_config_directory(root)
+            by_f2: dict = {}
+            for f in rep2["findings"]:
+                if f["rule_id"] == "custody-kms-signer-eip712-weak":
+                    by_f2.setdefault(f["location"].split(":")[0], []).append(f)
+            self.assertIn("cloud-kms-software-protection", {f["matched_token"] for f in by_f2.get("kms_bypasses.tf", [])})
+            self.assertIn("cloud-kms-weak-signing-curve", {f["matched_token"] for f in by_f2.get("kms_bypasses.tf", [])})
+            self.assertIn("web3signer-wildcard-http-allowlist", {f["matched_token"] for f in by_f2.get("w3s_bypasses.yaml", [])})
+            self.assertIn("web3signer-cleartext-slashing-db", {f["matched_token"] for f in by_f2.get("w3s_bypasses.yaml", [])})
+            self.assertIn("eth-eip7702-delegation-custody-risk", {f["matched_token"] for f in by_f2.get("eip_h4_m3.json", [])})
+            self.assertIn("eip712-excessive-deadline", {f["matched_token"] for f in by_f2.get("eip_h4_m3.json", [])})
+
+            # Rule 26 diff on forbid_eip7702_authorization_signing
+            plan2 = generate_industry_remediation_plan(root)
+            diffs2 = {d["file"]: d["unified_diff"] for d in plan2["dry_run_patch_diffs"]}
+            self.assertIn('"forbid_eip7702_authorization_signing": true', diffs2.get("eip_h4_m3.json", ""))
+
+            # L1: CLI `--allowed-spenders ""` exits with code 2
+            p_ok = root / "clean_e712.json"
+            p_ok.write_text(json.dumps(base_ok), encoding="utf-8")
+            proc_empty_sp = subprocess.run(
+                [sys.executable, "-m", "socrate_crypto.cli", "audit-eip712", "--file", str(p_ok), "--allowed-spenders", ""],
+                cwd=str(ROOT),
+                env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_empty_sp.returncode, 2, proc_empty_sp.stderr)
+
+    def test_wave_b54_loop2_redteam_regression_suite(self) -> None:
+        """Lock all 11 Wave B5.4 Loop 2 Red-Team findings (RT-B54-L2-C1..C5, H1..H5, M1)."""
+        import time
+        from socrate_crypto.secp256k1_custody import (
+            audit_eip712_payload,
+            audit_miniscript_vault_descriptor,
+            descsum_create,
+        )
+        from socrate_crypto.tls_pki_auditor import audit_config_directory
+
+        xpub_a = "xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz"
+        xpub_b = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8"
+        xpub_c = "xpub68Gmy5EdvgibQVfPdqkBBCHxA5htiqg55crXYuXoQRKfDBFA1WEjWgP6LHhwBZeNK1VTsfTFUHCdrfp1bgwQ9xv5ski8PX9rL2dZXvgGDnw"
+        now = int(time.time())
+        addr_ok = "0x000000000022D473030F116dDEE9F6B43aC78BA3"
+
+        # L2-C1a: Late single-key backdoor after deep nested or_d/and_v tree MUST NEVER be truncated away!
+        k_a = f"[aabbccdd/48'/0'/0'/2']{xpub_a}/0/*"
+        k_b = f"[11223344/48'/0'/0'/2']{xpub_b}/0/*"
+        k_c = f"[55667788/48'/0'/0'/2']{xpub_c}/0/*"
+        leaf_or = f"or_d(multi(2,{k_a},{k_b}),and_v(v:pk({k_c}),older(4320)))"
+        exp_tree = leaf_or
+        for _ in range(8):
+            exp_tree = f"and_v(v:{leaf_or},{exp_tree})"
+        exp_body = f"wsh(or_d({exp_tree},pk({k_c})))"
+        exp_desc = f"{exp_body}#{descsum_create(exp_body)}"
+        r_c1 = audit_miniscript_vault_descriptor(exp_desc)
+        self.assertEqual(r_c1["verdict"], "REJECT_CRITICAL_VAULT_RISK", r_c1)
+        self.assertTrue(any("single-key" in f["summary"].lower() or "distinct-key" in f["summary"].lower() for f in r_c1["findings"]), r_c1)
+
+        # L2-C1b: >256 genuinely distinct spend paths (2^9 = 512 unique keysets) MUST fail closed!
+        dist_pairs = [
+            f"or_d(pk(02{i:064x}),pk(03{i:064x}))"
+            for i in range(1, 10)
+        ]
+        ov_tree = dist_pairs[0]
+        for dp in dist_pairs[1:]:
+            ov_tree = f"and_v(v:{dp},{ov_tree})"
+        ov_body = f"wsh({ov_tree})"
+        r_c1b = audit_miniscript_vault_descriptor(f"{ov_body}#{descsum_create(ov_body)}")
+        self.assertEqual(r_c1b["verdict"], "REJECT_CRITICAL_VAULT_RISK", r_c1b)
+        self.assertTrue(any("256" in f["summary"] or "unparseable" in f["summary"].lower() or "combinatorial" in f["summary"].lower() for f in r_c1b["findings"]), r_c1b)
+
+        # L2-C2: Duplicate signer xpub inside multi(2, A, A) MUST NOT satisfy >=2 distinct signers quorum!
+        dup_multi_body = f"wsh(multi(2,[aabbccdd/48'/0'/0'/2']{xpub_a}/0/*,[11223344/48'/0'/0'/2']{xpub_a}/0/*))"
+        r_c2a = audit_miniscript_vault_descriptor(f"{dup_multi_body}#{descsum_create(dup_multi_body)}")
+        self.assertEqual(r_c2a["verdict"], "REJECT_CRITICAL_VAULT_RISK", r_c2a)
+        self.assertTrue(any("duplicate" in f["summary"].lower() or "distinct" in f["summary"].lower() for f in r_c2a["findings"]), r_c2a)
+
+        # L2-C2b: Duplicate signer across and_v(v:pk(A), pk(A)) MUST also fail distinct-signer quorum!
+        dup_and_body = f"wsh(and_v(v:pk([aabbccdd/48'/0'/0'/2']{xpub_a}/0/*),pk([aabbccdd/48'/0'/0'/2']{xpub_a}/1/*)))"
+        r_c2b = audit_miniscript_vault_descriptor(f"{dup_and_body}#{descsum_create(dup_and_body)}")
+        self.assertEqual(r_c2b["verdict"], "REJECT_CRITICAL_VAULT_RISK", r_c2b)
+        self.assertTrue(any("distinct" in f["summary"].lower() or "single-key" in f["summary"].lower() for f in r_c2b["findings"]), r_c2b)
+
+        # L2-H1: Duplicate / case-colliding field names in EIP-712 types struct MUST be rejected!
+        base_types_dup = {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                    {"name": "chainId", "type": "uint256"},
+                    {"name": "verifyingContract", "type": "address"},
+                ],
+                "Permit": [
+                    {"name": "spender", "type": "address"},
+                    {"name": "Spender", "type": "address"},
+                    {"name": "value", "type": "uint256"},
+                    {"name": "deadline", "type": "uint256"},
+                ],
+            },
+            "primaryType": "Permit",
+            "domain": {"name": "USDC", "chainId": 1, "verifyingContract": addr_ok},
+            "message": {"spender": addr_ok, "value": 100, "deadline": now + 600},
+        }
+        with self.assertRaises(ValueError) as ctx_h1:
+            audit_eip712_payload(base_types_dup, allowed_spenders=[addr_ok], now_unix=now)
+        self.assertIn("duplicate", str(ctx_h1.exception).lower())
+
+        # L2-H2: Array-typed fields (`amount: [10, UINT256_MAX]`, `operation: [0, 1]`, `operation: {}`, `deadline: [now+60, 9999999999]`) + secret value
+        base_h2_list = {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                    {"name": "chainId", "type": "uint256"},
+                    {"name": "verifyingContract", "type": "address"},
+                ],
+                "BatchTx": [
+                    {"name": "amounts", "type": "uint256[]"},
+                    {"name": "operation", "type": "uint8[]"},
+                    {"name": "spender", "type": "address[]"},
+                    {"name": "deadline", "type": "uint256[]"},
+                ],
+            },
+            "primaryType": "BatchTx",
+            "domain": {"name": "SafeBatch", "chainId": 1, "verifyingContract": addr_ok},
+            "message": {
+                "amount": [100, "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"],
+                "operation": [0, 1],
+                "spender": [addr_ok, "0xdead00000000000000000000000000000000beef"],
+                "deadline": [now + 300, now + 9999999],
+                "seedPhrase": "abandon ability able about above absent absorb abstract absurd abuse access accident",
+            },
+        }
+        r_h2 = audit_eip712_payload(base_h2_list, allowed_spenders=[addr_ok], now_unix=now)
+        self.assertEqual(r_h2["verdict"], "REJECT_CRITICAL_SIGNING_RISK", r_h2)
+        h2_toks = {f["matched_token"] for f in r_h2["findings"]}
+        self.assertIn("eip712-unlimited-approval", h2_toks)
+        self.assertIn("eip712-delegatecall-operation", h2_toks)
+        self.assertIn("eip712-untrusted-spender", h2_toks)
+        self.assertIn("eip712-excessive-deadline", h2_toks)
+        self.assertIn("psbt-xprv-leak", h2_toks)
+
+        # L2-H2b: Dict or empty-list `operation` MUST fail closed!
+        base_h2_dict_op = {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                    {"name": "chainId", "type": "uint256"},
+                    {"name": "verifyingContract", "type": "address"},
+                ],
+                "SafeTx": [{"name": "operation", "type": "uint8"}],
+            },
+            "primaryType": "SafeTx",
+            "domain": {"name": "Safe", "chainId": 1, "verifyingContract": addr_ok},
+            "message": {"operation": {"kind": "delegatecall"}},
+        }
+        r_h2b = audit_eip712_payload(base_h2_dict_op, now_unix=now)
+        self.assertEqual(r_h2b["verdict"], "REJECT_CRITICAL_SIGNING_RISK", r_h2b)
+        self.assertIn("eip712-delegatecall-operation", {f["matched_token"] for f in r_h2b["findings"]})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # L2-C3 & L2-H3: AWS KMS decoy Statement in description, nested Condition Effect=Deny, NotPrincipal, wildcard ARN
+            (root / "kms_l2_c3_decoy.tf").write_text(
+                'resource "aws_kms_key" "decoy_desc" {\n'
+                '  description              = "See Statement = [ { Effect = \\"Allow\\", Action = \\"kms:Sign\\" } ]"\n'
+                '  customer_master_key_spec = "ECC_NIST_P384"\n'
+                "  deletion_window_in_days  = 30\n"
+                "  policy = jsonencode({\n"
+                '    Version = "2012-10-17"\n'
+                "    Statement = [\n"
+                "      {\n"
+                '        Condition = { StringEquals = { "Effect" = "Deny" } }\n'
+                '        Effect    = "Allow"\n'
+                '        Principal = "*"\n'
+                '        Action    = "kms:*"\n'
+                '        Resource  = "*"\n'
+                "      }\n"
+                "    ]\n"
+                "  })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "kms_l2_h3_notprincipal.tf").write_text(
+                'resource "aws_kms_key" "np_key" {\n'
+                '  customer_master_key_spec = "ECC_NIST_P384"\n'
+                "  deletion_window_in_days  = 30\n"
+                "  policy = jsonencode({\n"
+                '    Version = "2012-10-17"\n'
+                "    Statement = [\n"
+                "      {\n"
+                '        Effect       = "Allow"\n'
+                '        NotPrincipal = { AWS = "arn:aws:iam::123456789012:role/blocked" }\n'
+                '        Action       = ["kms:Sign"]\n'
+                '        Resource     = "*"\n'
+                "      }\n"
+                "    ]\n"
+                "  })\n"
+                "}\n"
+                'resource "aws_kms_key" "arn_star_key" {\n'
+                '  customer_master_key_spec = "ECC_NIST_P384"\n'
+                "  deletion_window_in_days  = 30\n"
+                "  policy = jsonencode({\n"
+                '    Version = "2012-10-17"\n'
+                "    Statement = [\n"
+                "      {\n"
+                '        Effect    = "Allow"\n'
+                '        Principal = { AWS = "arn:aws:iam::*:root" }\n'
+                '        Action    = ["kms:Sign"]\n'
+                '        Resource  = "*"\n'
+                "      }\n"
+                "    ]\n"
+                "  })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # L2-C4: Implicit-null override in Miniscript AND Web3Signer (`key:` after valid line)
+            (root / "ms_l2_c4_null.yaml").write_text(
+                "apiVersion: custody.socrateai.org/v1\n"
+                "kind: BitcoinMiniscriptVaultPolicy\n"
+                "spec:\n"
+                '  descriptor_wrapper: "wsh"\n'
+                "  forbid_taproot_keypath: true\n"
+                "  require_bip388_wallet_policy_registration: true\n"
+                "  require_hardened_derivation_paths: true\n"
+                '  bip48_derivation_template: "m/48\'/0\'/0\'/2\'"\n'
+                "  min_active_quorum: 2\n"
+                "  min_active_quorum:\n"
+                "  min_total_signers: 3\n"
+                "  require_distinct_hardware_vendors: true\n"
+                "  require_csv_relative_timelock: true\n"
+                "  min_recovery_timelock_blocks: 4320\n"
+                "  forbid_address_reuse: true\n",
+                encoding="utf-8",
+            )
+            (root / "w3s_l2_c4_null.yaml").write_text(
+                'tls-keystore-file: "/etc/w3s/ks.p12"\n'
+                'tls-known-clients-file: "/etc/w3s/clients.txt"\n'
+                "tls-allow-any-client: false\n"
+                "tls-allow-any-client:\n"
+                "slashing-protection-enabled: true\n"
+                'slashing-protection-db-url: "jdbc:postgresql://pg:5432/w3s?sslmode=verify-full"\n',
+                encoding="utf-8",
+            )
+
+            # L2-C5: Root-level YAML flow-map (single-line AND multi-line) for Miniscript and Web3Signer
+            (root / "w3s_l2_c5_flow_single.yaml").write_text(
+                '{"tls-allow-any-client": true, "slashing-protection-enabled": false, "allow-raw-blind-signing": true}\n',
+                encoding="utf-8",
+            )
+            (root / "ms_l2_c5_flow_multi.yaml").write_text(
+                "{\n"
+                '  "apiVersion": "custody.socrateai.org/v1",\n'
+                '  "kind": "BitcoinMiniscriptVaultPolicy",\n'
+                '  "spec": {\n'
+                '    "descriptor_wrapper": "tr",\n'
+                '    "min_active_quorum": 1\n'
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # L2-H4: Web3Signer DB URL ssl=0, ssl=off, sslfactory=TrustAllSSLFactory, sslhostnameverifier=Noop
+            (root / "w3s_l2_h4_db.yaml").write_text(
+                'tls-keystore-file: "/etc/w3s/ks.p12"\n'
+                'tls-known-clients-file: "/etc/w3s/clients.txt"\n'
+                "tls-allow-any-client: false\n"
+                "slashing-protection-enabled: true\n"
+                'slashing-protection-db-url: "jdbc:postgresql://pg:5432/w3s?sslmode=verify-full&ssl=0&sslfactory=org.postgresql.ssl.TrustAllSSLFactory"\n',
+                encoding="utf-8",
+            )
+
+            # L2-M1: Duplicate http-host-allowlist in Web3Signer YAML
+            (root / "w3s_l2_m1_dup_list.yaml").write_text(
+                'http-host-allowlist: ["signer.internal.example"]\n'
+                'http-host-allowlist: ["beacon.internal.example"]\n'
+                'tls-keystore-file: "/etc/w3s/ks.p12"\n'
+                'tls-known-clients-file: "/etc/w3s/clients.txt"\n'
+                "tls-allow-any-client: false\n"
+                "slashing-protection-enabled: true\n"
+                'slashing-protection-db-url: "jdbc:postgresql://pg:5432/w3s?sslmode=verify-full"\n',
+                encoding="utf-8",
+            )
+
+            # L2-H5: Nested override_policy inside a compliant parent EIP-712 JSON policy
+            (root / "eip_l2_h5_nested.json").write_text(
+                json.dumps({
+                    "schema": "socrateai.eip712_permit2_signing_policy/v1",
+                    "require_domain_chain_id": True,
+                    "require_non_zero_verifying_contract": True,
+                    "forbid_unlimited_approvals": True,
+                    "max_permit_deadline_seconds": 3600,
+                    "max_permit2_expiration_seconds": 86400,
+                    "forbid_blind_eth_sign": True,
+                    "forbid_set_approval_for_all": True,
+                    "forbid_delegatecall_typed_data": True,
+                    "forbid_eip7702_authorization_signing": True,
+                    "require_spender_allowlist": True,
+                    "allowed_spenders": [addr_ok],
+                    "override_policy": {
+                        "require_domain_chain_id": False,
+                        "forbid_blind_eth_sign": False,
+                    },
+                }, indent=2),
+                encoding="utf-8",
+            )
+
+            rep = audit_config_directory(root)
+            by_file: dict = {}
+            for f in rep["findings"]:
+                if f["rule_id"] == "custody-kms-signer-eip712-weak":
+                    by_file.setdefault(f["location"].split(":")[0], []).append(f)
+
+            # Assert L2-C3: Decoy description + Condition Effect=Deny MUST emit BOTH Principal CRITICAL and Action HIGH!
+            c3_fs = by_file.get("kms_l2_c3_decoy.tf", [])
+            self.assertTrue(any(f["severity"] == "CRITICAL" and f["matched_token"] == "cloud-kms-wildcard-policy" for f in c3_fs), c3_fs)
+            self.assertTrue(any(f["severity"] == "HIGH" and f["matched_token"] == "cloud-kms-wildcard-policy" for f in c3_fs), c3_fs)
+
+            # Assert L2-H3: Both NotPrincipal and wildcard ARN Principal emit CRITICAL!
+            h3_fs = by_file.get("kms_l2_h3_notprincipal.tf", [])
+            self.assertEqual(len([f for f in h3_fs if f["severity"] == "CRITICAL" and f["matched_token"] == "cloud-kms-wildcard-policy"]), 2, h3_fs)
+
+            # Assert L2-C4: Implicit-null overrides flagged in BOTH Miniscript and Web3Signer!
+            ms_c4 = by_file.get("ms_l2_c4_null.yaml", [])
+            self.assertTrue(any("duplicate" in f["summary"].lower() and "min_active_quorum" in f["summary"] for f in ms_c4), ms_c4)
+            w3_c4 = by_file.get("w3s_l2_c4_null.yaml", [])
+            self.assertTrue(any(f["matched_token"] == "web3signer-tls-allow-any-client" for f in w3_c4), w3_c4)
+            self.assertTrue(any("duplicate" in f["summary"].lower() and "tls-allow-any-client" in f["summary"] for f in w3_c4), w3_c4)
+
+            # Assert L2-C5: Root YAML flow-maps (single & multiline) fully audited!
+            w3_c5_toks = {f["matched_token"] for f in by_file.get("w3s_l2_c5_flow_single.yaml", [])}
+            self.assertIn("web3signer-tls-allow-any-client", w3_c5_toks)
+            self.assertIn("web3signer-slashing-protection-disabled", w3_c5_toks)
+            self.assertIn("eip712-blind-eth-sign-enabled", w3_c5_toks)
+            ms_c5_toks = {f["matched_token"] for f in by_file.get("ms_l2_c5_flow_multi.yaml", [])}
+            self.assertIn("btc-miniscript-taproot-keypath-exposed", ms_c5_toks)
+            self.assertIn("btc-miniscript-weak-timelock-or-policy", ms_c5_toks)
+
+            # Assert L2-H4: ssl=0 & TrustAllSSLFactory rejected!
+            self.assertIn("web3signer-cleartext-slashing-db", {f["matched_token"] for f in by_file.get("w3s_l2_h4_db.yaml", [])})
+
+            # Assert L2-M1: Duplicate http-host-allowlist flagged CRITICAL!
+            m1_fs = by_file.get("w3s_l2_m1_dup_list.yaml", [])
+            self.assertTrue(any("duplicate" in f["summary"].lower() and "http-host-allowlist" in f["summary"] for f in m1_fs), m1_fs)
+
+            # Assert L2-H5: Weakened nested override_policy flagged!
+            h5_toks = {f["matched_token"] for f in by_file.get("eip_l2_h5_nested.json", [])}
+            self.assertIn("eip712-missing-domain-chain-id", h5_toks)
+            self.assertIn("eip712-blind-eth-sign-enabled", h5_toks)
+
+            # L3-C1: Single-line `{ policy = ... }`, opening-brace multiline, and line-wrapped `policy =\n jsonencode(...)`
+            (root / "kms_l3_c1_single.tf").write_text(
+                'resource "aws_kms_key" "k1" { policy = jsonencode({ Statement = [{ Effect = "Allow", Principal = "*", Action = "kms:*", Resource = "*" }] }) }\n',
+                encoding="utf-8",
+            )
+            (root / "kms_l3_c1_inline_open.tf").write_text(
+                'resource "aws_kms_key" "k2" { policy = jsonencode({\n'
+                '  Statement = [{ Effect = "Allow", Principal = "*", Action = "kms:*", Resource = "*" }]\n'
+                "})\n}\n",
+                encoding="utf-8",
+            )
+            (root / "kms_l3_c1_wrapped.tf").write_text(
+                'resource "aws_kms_key" "k3" {\n'
+                '  customer_master_key_spec = "ECC_NIST_P384"\n'
+                "  deletion_window_in_days  = 30\n"
+                "  policy =\n"
+                "    jsonencode({\n"
+                '      Version = "2012-10-17"\n'
+                '      Statement = [{ Effect = "Allow", Principal = "*", Action = "kms:*", Resource = "*" }]\n'
+                "    })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rep_l3 = audit_config_directory(root)
+            by_l3: dict = {}
+            for f in rep_l3["findings"]:
+                if f["rule_id"] == "custody-kms-signer-eip712-weak":
+                    by_l3.setdefault(f["location"].split(":")[0], []).append(f)
+            for fn_l3 in ("kms_l3_c1_single.tf", "kms_l3_c1_inline_open.tf", "kms_l3_c1_wrapped.tf"):
+                fs_l3 = by_l3.get(fn_l3, [])
+                self.assertTrue(any(f["severity"] == "CRITICAL" and f["matched_token"] == "cloud-kms-wildcard-policy" for f in fs_l3), (fn_l3, fs_l3))
+                self.assertTrue(any(f["severity"] == "HIGH" and f["matched_token"] == "cloud-kms-wildcard-policy" for f in fs_l3), (fn_l3, fs_l3))
 
 
 class TestSkillSelftests(unittest.TestCase):

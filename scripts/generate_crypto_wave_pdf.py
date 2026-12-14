@@ -294,6 +294,7 @@ def build_wave_report_html(
     planb24 = local_b.get("plan_b_wave_b2_4_zk_rollup_kzg_fiat_shamir")
     planb34 = local_b.get("plan_b_wave_b3_4_ztna_consul_calico_nebula")
     planb44 = local_b.get("plan_b_wave_b4_4_oidc_keycloak_dex_argocd_flux")
+    planb54 = local_b.get("plan_b_wave_b5_4_kms_miniscript_web3signer_eip712")
     rust_t = local_b.get("rust_runux_crypto_fw_tests", {})
 
     b2_bench_row = ""
@@ -559,6 +560,17 @@ def build_wave_report_html(
             f"      <td>{_esc(planb44.get('p95_ms', 0))} ms</td>\n"
             f"      <td>{_esc(planb44.get('p99_ms', 0))} ms</td>\n"
             f"      <td>{_esc(planb44.get('total_findings', 0))} findings, {_esc(planb44.get('dry_run_patch_diffs_count', 0))} dry-run diffs</td>\n"
+            "    </tr>\n"
+        )
+    if isinstance(planb54, dict):
+        b2_bench_row += (
+            "    <tr>\n"
+            "      <td><strong>Plan B B5.4 Cloud KMS, Miniscript, Web3Signer &amp; EIP-712</strong></td>\n"
+            "      <td>Offline EIP-712/Permit2 + BIP-380 Miniscript + Cloud KMS HSM + Web3Signer mTLS + Rule 26 diffs</td>\n"
+            f"      <td>{_esc(planb54.get('p50_ms', 0))} ms</td>\n"
+            f"      <td>{_esc(planb54.get('p95_ms', 0))} ms</td>\n"
+            f"      <td>{_esc(planb54.get('p99_ms', 0))} ms</td>\n"
+            f"      <td>{_esc(planb54.get('total_findings', 0))} findings, {_esc(planb54.get('eip712_findings', 0))} EIP-712 alerts, {_esc(planb54.get('dry_run_patch_diffs_count', 0))} dry-run diffs</td>\n"
             "    </tr>\n"
         )
 

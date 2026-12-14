@@ -4644,7 +4644,7 @@ spec:
               entries:
                 - keyless:
                     issuer: "https://token.actions.githubusercontent.com"
-                    subjectRegExp: '^https://github\.com/your-org/.*'
+                    subjectRegExp: '^https://github\\.com/your-org/.*'
                     rekor:
                       url: "https://rekor.sigstore.dev"
                     ctlog:
@@ -6799,6 +6799,144 @@ spec:
 """
 
 # ---------------------------------------------------------------------------
+# Workstream B5 [P1.4 / Wave B5.4]: Cloud KMS HSM Signers, Bitcoin Miniscript
+# Vaults, Ethereum Web3Signer Remote Validators & EIP-712/Permit2 Guardrails
+# ---------------------------------------------------------------------------
+
+CLOUD_KMS_SIGNING_KEY_POLICY_TF = """# Plan B [P1.4 / Wave B5.4] — Multi-Cloud KMS / CloudHSM Asymmetric Signing Key Policy (AWS / GCP / Azure)
+# Epistemic basis:
+#   - OFFICIAL_POLICY: NSA PP-26-4956, CNSA 2.0, Chrome 164 (Mar 15 2027), FIPS 140-3 Level 3 HSM non-exportable keys.
+#   - PEER_REVIEWED: arXiv:2603.28846 (secp256k1/P-256 margin erosion -> mandate P-384 / HSM-backed signing keys).
+
+resource "aws_kms_key" "custody_p384_signer" {
+  description              = "CryptoShield Plan B5.4 P-384 signing key (non-exportable, 30-day deletion window)"
+  key_usage                = "SIGN_VERIFY"
+  customer_master_key_spec = "ECC_NIST_P384"
+  deletion_window_in_days  = 30
+  multi_region             = false
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AllowCustodySignerRoleOnly"
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::${var.aws_account_id}:role/custody-signer-p384" }
+        Action    = ["kms:Sign", "kms:GetPublicKey", "kms:DescribeKey"]
+        Resource  = "*"
+      }
+    ]
+  })
+}
+
+resource "google_kms_crypto_key" "custody_hsm_p384_signer" {
+  name                       = "custody-hsm-p384-signer"
+  key_ring                   = google_kms_key_ring.custody.id
+  purpose                    = "ASYMMETRIC_SIGN"
+  destroy_scheduled_duration = "2592000s"
+
+  version_template {
+    algorithm        = "EC_SIGN_P384_SHA384"
+    protection_level = "HSM"
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "azurerm_key_vault" "custody_hsm_vault" {
+  name                       = "kv-cryptoshield-custody-hsm"
+  location                   = var.azure_location
+  resource_group_name        = var.azure_resource_group
+  tenant_id                  = var.azure_tenant_id
+  sku_name                   = "premium"
+  soft_delete_retention_days = 90
+  purge_protection_enabled   = true
+}
+
+resource "azurerm_key_vault_key" "custody_hsm_p384_signer" {
+  name         = "custody-hsm-p384-signer"
+  key_vault_id = azurerm_key_vault.custody_hsm_vault.id
+  key_type     = "EC-HSM"
+  curve        = "P-384"
+  key_opts     = ["sign", "verify"]
+  exportable   = false
+}
+"""
+
+BTC_MINISCRIPT_VAULT_POLICY_YAML = """# Plan B [P1.4 / Wave B5.4] — Institutional & Self-Custody Bitcoin BIP-380/388 Miniscript wsh() Vault Policy
+# Epistemic basis:
+#   - PEER_REVIEWED: Google QAI / Stanford / EF arXiv:2603.28846 (<500k physical qubits for exposed secp256k1 pubkeys)
+#   - OFFICIAL_POLICY: BIP-380 Output Descriptors, BIP-388 Wallet Policies, BIP-68 CSV Timelocks, BIP-360 P2MR readiness
+apiVersion: custody.socrateai.org/v1
+kind: BitcoinMiniscriptVaultPolicy
+metadata:
+  name: institutional-btc-miniscript-wsh-timelock-vault
+spec:
+  descriptor_wrapper: "wsh"
+  forbid_taproot_keypath: true
+  require_bip388_wallet_policy_registration: true
+  require_hardened_derivation_paths: true
+  bip48_derivation_template: "m/48'/0'/0'/2'"
+  min_active_quorum: 2
+  min_total_signers: 3
+  require_distinct_hardware_vendors: true
+  require_csv_relative_timelock: true
+  min_recovery_timelock_blocks: 4320
+  max_recovery_timelock_blocks: 52560
+  forbid_address_reuse: true
+  forbid_non_standard_miniscript: true
+  bip360_p2mr_migration_ready: true
+"""
+
+ETH_WEB3SIGNER_VALIDATOR_POLICY_YAML = """# Plan B [P1.4 / Wave B5.4] — Hardened Ethereum Web3Signer Institutional Validator & Remote Signer Policy
+# Epistemic basis:
+#   - OFFICIAL_POLICY: NSA PP-26-4956 Action 2 (mTLS, zero unauthenticated remote signing), EIP-3076 slashing protection.
+#   - PEER_REVIEWED: arXiv:2603.28846 (zero plaintext local keystores; external HSM/Vault/KMS backed signing).
+http-listen-host: "127.0.0.1"
+http-listen-port: 9000
+http-host-allowlist:
+  - "signer.internal.example"
+http-cors-origins:
+  - "https://validator.internal.example"
+tls-keystore-file: "/etc/web3signer/tls/p384_keystore.p12"
+tls-keystore-password-file: "/run/secrets/web3signer_tls_pw"
+tls-known-clients-file: "/etc/web3signer/tls/known_clients.txt"
+tls-allow-any-client: false
+slashing-protection-enabled: true
+slashing-protection-db-url: "jdbc:postgresql://pg-slashing.internal.example:5432/web3signer?sslmode=verify-full"
+slashing-protection-pruning-enabled: true
+key-manager-backend: "hashicorp-vault-hsm"
+allow-raw-blind-signing: false
+metrics-enabled: true
+metrics-host: "127.0.0.1"
+"""
+
+EIP712_PERMIT2_SIGNING_POLICY_JSON = """{
+  "schema": "socrateai.eip712_permit2_signing_policy/v1",
+  "epistemic_basis": {
+    "quantum_margin": "PEER_REVIEWED (arXiv:2603.28846)",
+    "signing_standard": "OFFICIAL_POLICY (EIP-712, EIP-2612, Permit2, EIP-7702 Defense)"
+  },
+  "require_domain_chain_id": true,
+  "require_non_zero_verifying_contract": true,
+  "forbid_unlimited_approvals": true,
+  "max_permit_deadline_seconds": 3600,
+  "max_permit2_expiration_seconds": 86400,
+  "forbid_blind_eth_sign": true,
+  "forbid_set_approval_for_all": true,
+  "forbid_delegatecall_typed_data": true,
+  "forbid_eip7702_authorization_signing": true,
+  "require_spender_allowlist": true,
+  "allowed_spenders": [
+    "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+    "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+  ]
+}
+"""
+
+# ---------------------------------------------------------------------------
 # Industry Patch Kit Generator (`patches/industry_plan_b/`)
 # ---------------------------------------------------------------------------
 
@@ -6894,6 +7032,10 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
         "b5_secp256k1_custody/hsm_pkcs11_hedged_ecdsa_policy.yaml": HSM_PKCS11_HEDGED_ECDSA_POLICY_YAML,
         "b5_secp256k1_custody/eth_safe_timelock_guard_policy.json": ETH_SAFE_TIMELOCK_GUARD_POLICY_JSON,
         "b5_secp256k1_custody/mpc_threshold_ecdsa_custody_policy.yaml": MPC_THRESHOLD_ECDSA_CUSTODY_POLICY_YAML,
+        "b5_secp256k1_custody/cloud_kms_signing_key_policy.tf": CLOUD_KMS_SIGNING_KEY_POLICY_TF,
+        "b5_secp256k1_custody/btc_miniscript_vault_policy.yaml": BTC_MINISCRIPT_VAULT_POLICY_YAML,
+        "b5_secp256k1_custody/eth_web3signer_validator_policy.yaml": ETH_WEB3SIGNER_VALIDATOR_POLICY_YAML,
+        "b5_secp256k1_custody/eip712_permit2_signing_policy.json": EIP712_PERMIT2_SIGNING_POLICY_JSON,
         "b6_cbom_siem_governance/prometheus_cryptoshield_alerts.yaml": PROMETHEUS_CRYPTOSHIELD_ALERTS_YAML,
         "b6_cbom_siem_governance/splunk_sentinel_cryptoshield_cef_rules.yaml": SPLUNK_SENTINEL_CRYPTOSHIELD_CEF_RULES_YAML,
         "b6_cbom_siem_governance/cbom_governance_policy.json": CBOM_GOVERNANCE_POLICY_JSON,
@@ -6917,7 +7059,7 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
         written.append(rel)
 
     manifest = {
-        "kit_version": "2.24.0-planb-wave-b4-oidc-keycloak-dex-argocd-flux",
+        "kit_version": "2.25.0-planb-wave-b5-kms-miniscript-web3signer-eip712",
         "scope": "Plan B General Industry Quick-Win Non-PQC & Hybrid Protection Suite (Workstreams B1-B6)",
         "epistemic_basis": "OFFICIAL_POLICY (Chrome 164 Mar 15 2027, NSA PP-26-4956, NIST IR 8547, RFC 8784, RFC 8725, RFC 10024, EIP-2537, BIP-360 P2MR)",
         "workstreams": {
@@ -7011,6 +7153,10 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
                 "FIPS 140-3 Level 3 HSM / PKCS#11 Hedged ECDSA & Post-Sign Verify Policy YAML",
                 "Institutional Gnosis Safe v1.4.1+ Timelock & EIP-712 Guard Policy JSON",
                 "Institutional Threshold ECDSA / MPC Custody Policy (CGGMP21 / DKLs23) YAML",
+                "Multi-Cloud KMS / CloudHSM Asymmetric P-384 Non-Exportable Signing Key Policy Terraform (AWS/GCP/Azure)",
+                "Institutional Bitcoin BIP-380/388 Miniscript wsh() CSV Timelock Vault Policy YAML",
+                "Hardened Ethereum Web3Signer Institutional Validator & Remote Signer mTLS/Slashing Policy YAML",
+                "Institutional EIP-712 Typed-Data & Permit2 Signing Guardrail Policy JSON",
             ],
             "B6_P1_CBOM_SIEM_Governance": [
                 "Prometheus / Alertmanager CBOM Governance Alert Rules YAML",
@@ -7353,6 +7499,7 @@ _RULE_TO_WORKSTREAM: Dict[str, Tuple[str, str, str]] = {
     "sec-btc-extended-privkey": ("B5", "P0", "Purge Bitcoin xprv/yprv/zprv/tprv immediately, rotate compromised seed, and store strictly xpub watch-only descriptors"),
     "custody-eip7702-or-descriptor-weak": ("B5", "P1", "Migrate Taproot/P2PK descriptors to wsh(sortedmulti(2,...)) and reject EIP-7702 delegated EOAs using standalone CommitRevealCustodyGuard"),
     "custody-psbt-hsm-mpc-weak": ("B5", "P0", "Enforce PSBT v2 SIGHASH_ALL + hash-hidden outputs (`btc_psbt_airgap_signing_policy.yaml`), FIPS 140-3 L3 non-extractable Hedged ECDSA HSM (`hsm_pkcs11_hedged_ecdsa_policy.yaml`), Safe Timelock Guard (`eth_safe_timelock_guard_policy.json`), and CGGMP21/DKLs23 MPC with ZKP & identifiable abort (`mpc_threshold_ecdsa_custody_policy.yaml`)"),
+    "custody-kms-signer-eip712-weak": ("B5", "P0", "Enforce Cloud KMS HSM P-384 non-exportable keys (`cloud_kms_signing_key_policy.tf`), Bitcoin Miniscript wsh() CSV timelock vaults (`btc_miniscript_vault_policy.yaml`), Web3Signer mTLS + EIP-3076 slashing protection (`eth_web3signer_validator_policy.yaml`), and EIP-712/Permit2 guardrails (`eip712_permit2_signing_policy.json`)"),
     # B6 [P1] CBOM / OPA / K8s Fleet Governance (mapped into B4 supply-chain/governance bucket)
     "governance-cbom-policy-weak": ("B4", "P1", "Enforce fail-closed CBOM governance (max_forbidden=0, max_deprecated_deadline=0, allow_unknown=false), OPA default allow := false (`opa_cbom_pqc_gate.rego`), and K8s Restricted PSS (`k8s_cronjob_cbom_fleet_audit.yaml`)"),
     "governance-admission-otel-weak": ("B4", "P0", "Enforce K8s ValidatingAdmissionPolicy `failurePolicy: Fail` & `Deny` (`k8s_validating_admission_cbom_cel.yaml`), OTel Collector TLS 1.3 mTLS (`otel_collector_cryptoshield_pipeline.yaml`), signed in-toto v1 ES384/ML-DSA-87 attestations (`in_toto_cbom_attestation_policy.json`), and strict compliance waivers (`compliance_control_matrix_cnsa2_dora_pci4.yaml`)"),
@@ -7570,6 +7717,8 @@ def _rewrite_config_line_safely(
     yaml_doc_is_dex: bool = False,
     yaml_doc_is_argocd_cm: bool = False,
     yaml_doc_is_flux: bool = False,
+    kms_res_type: str = "",
+    is_b54_custody_policy_file: bool = False,
 ) -> Tuple[str, List[str]]:
     """Apply conservative, directive-anchored Plan B rewrites preserving comments, CRLF, and unrelated flags."""
     if is_go_file or is_rust_file:
@@ -9374,16 +9523,70 @@ def _rewrite_config_line_safely(
             if kc_pkce:
                 notes.append('Upgrade Keycloak PKCE challenge method from "plain" to "S256" (Wave B4.4)')
 
-    # Rule 20, 21 & 23 (Wave B5.3 / B6.3 / B2.4): Custody, Governance & ZK Rollup/FRI/KZG Policy safe dry-run boolean guardrails
+    # Rule 26 (Wave B5.4): Multi-Cloud KMS/HSM Terraform & Bitcoin Miniscript wrapper safe dry-run diffs
+    if kms_res_type == "aws_kms_key":
+        m_aks = re.match(r'^(\s*(?:customer_master_key_spec|key_spec)\s*=\s*)"(?:ECC_NIST_P256|RSA_2048)"(\s*)$', updated, re.IGNORECASE)
+        if m_aks:
+            updated = f'{m_aks.group(1)}"ECC_NIST_P384"{m_aks.group(2)}'
+            notes.append('Upgrade AWS KMS key spec to "ECC_NIST_P384" (Wave B5.4)')
+        m_akd = re.match(r"^(\s*deletion_window_in_days\s*=\s*)([0-9]+)(\s*)$", updated, re.IGNORECASE)
+        if m_akd and int(m_akd.group(2)) < 30:
+            updated = f"{m_akd.group(1)}30{m_akd.group(3)}"
+            notes.append("Raise AWS KMS deletion_window_in_days to 30 (Wave B5.4)")
+    elif kms_res_type == "google_kms_crypto_key":
+        m_gka = re.match(r'^(\s*algorithm\s*=\s*)"(?:EC_SIGN_P256_SHA256|RSA_SIGN_PSS_2048_SHA256|RSA_SIGN_PKCS1_2048_SHA256)"(\s*)$', updated, re.IGNORECASE)
+        if m_gka:
+            updated = f'{m_gka.group(1)}"EC_SIGN_P384_SHA384"{m_gka.group(2)}'
+            notes.append('Upgrade GCP Cloud KMS signing algorithm to "EC_SIGN_P384_SHA384" (Wave B5.4)')
+        m_gkp = re.match(r'^(\s*protection_level\s*=\s*)"SOFTWARE"(\s*)$', updated, re.IGNORECASE)
+        if m_gkp:
+            updated = f'{m_gkp.group(1)}"HSM"{m_gkp.group(2)}'
+            notes.append('Upgrade GCP Cloud KMS protection_level to "HSM" (Wave B5.4)')
+    elif kms_res_type == "azurerm_key_vault_key":
+        m_akt = re.match(r'^(\s*key_type\s*=\s*)"(EC|RSA)"(\s*)$', updated, re.IGNORECASE)
+        if m_akt:
+            updated = f'{m_akt.group(1)}"{m_akt.group(2).upper()}-HSM"{m_akt.group(3)}'
+            notes.append(f'Upgrade Azure Key Vault key_type to "{m_akt.group(2).upper()}-HSM" (Wave B5.4)')
+        m_akc = re.match(r'^(\s*curve\s*=\s*)"P-?256"(\s*)$', updated, re.IGNORECASE)
+        if m_akc:
+            updated = f'{m_akc.group(1)}"P-384"{m_akc.group(2)}'
+            notes.append('Upgrade Azure Key Vault curve to "P-384" (Wave B5.4)')
+        m_ake = re.match(r"^(\s*exportable\s*=\s*)true(\s*)$", updated, re.IGNORECASE)
+        if m_ake:
+            updated = f"{m_ake.group(1)}false{m_ake.group(2)}"
+            notes.append("Enforce Azure Key Vault key exportable = false (Wave B5.4)")
+    elif kms_res_type == "azurerm_key_vault":
+        m_app = re.match(r"^(\s*purge_protection_enabled\s*=\s*)false(\s*)$", updated, re.IGNORECASE)
+        if m_app:
+            updated = f"{m_app.group(1)}true{m_app.group(2)}"
+            notes.append("Enable Azure Key Vault purge_protection_enabled = true (Wave B5.4)")
+        m_asd = re.match(r"^(\s*soft_delete_retention_days\s*=\s*)([0-9]+)(\s*)$", updated, re.IGNORECASE)
+        if m_asd and int(m_asd.group(2)) < 30:
+            updated = f"{m_asd.group(1)}90{m_asd.group(3)}"
+            notes.append("Raise Azure Key Vault soft_delete_retention_days to 90 (Wave B5.4)")
+    if is_b54_custody_policy_file and not is_json_file and not in_yaml_block_scalar:
+        m_msw = re.match(r'^(\s*["\']?descriptor_wrapper["\']?\s*:\s*)(?:"(?:tr|taproot)"|\'(?:tr|taproot)\'|tr|taproot)(\s*)$', updated, re.IGNORECASE)
+        if m_msw:
+            updated = f'{m_msw.group(1)}"wsh"{m_msw.group(2)}'
+            notes.append('Migrate Bitcoin Miniscript descriptor_wrapper from Taproot to "wsh" (Wave B5.4)')
+
+    # Rule 20, 21, 23 & 26 (Wave B5.3 / B6.3 / B2.4 / B5.4): Custody, Governance & ZK Rollup/FRI/KZG Policy safe dry-run boolean guardrails
     # Strictly string-aware for JSON (never mutates JSON string values!) and line-anchored for YAML!
-    if is_custody_policy_file or is_gov_b63_policy_file or is_zk_b24_policy_file:
-        _CUSTODY_SET_FALSE_KEYS = frozenset({
-            "key_extractable",
-            "allow_raw_hash_blind_signing",
-            "allow_delegatecall",
-            "allow_blind_eth_sign",
-            "allow_unlimited_erc20_approvals",
-        }) if is_custody_policy_file else frozenset()
+    if is_custody_policy_file or is_gov_b63_policy_file or is_zk_b24_policy_file or is_b54_custody_policy_file:
+        _CUSTODY_SET_FALSE_KEYS = (
+            frozenset({
+                "key_extractable",
+                "allow_raw_hash_blind_signing",
+                "allow_delegatecall",
+                "allow_blind_eth_sign",
+                "allow_unlimited_erc20_approvals",
+            }) if is_custody_policy_file else frozenset()
+        ) | (
+            frozenset({
+                "tls-allow-any-client",
+                "allow-raw-blind-signing",
+            }) if is_b54_custody_policy_file else frozenset()
+        )
         _CUSTODY_SET_TRUE_KEYS = (
             frozenset({
                 "post_sign_self_verify_required",
@@ -9401,6 +9604,25 @@ def _rewrite_config_line_safely(
                 "require_contract_only_safe",
                 "require_eip712_domain_chain_id_binding",
             }) if is_custody_policy_file else frozenset()
+        ) | (
+            frozenset({
+                "forbid_taproot_keypath",
+                "require_bip388_wallet_policy_registration",
+                "require_hardened_derivation_paths",
+                "require_distinct_hardware_vendors",
+                "require_csv_relative_timelock",
+                "forbid_address_reuse",
+                "forbid_non_standard_miniscript",
+                "slashing-protection-enabled",
+                "require_domain_chain_id",
+                "require_non_zero_verifying_contract",
+                "forbid_unlimited_approvals",
+                "forbid_blind_eth_sign",
+                "forbid_set_approval_for_all",
+                "forbid_delegatecall_typed_data",
+                "forbid_eip7702_authorization_signing",
+                "require_spender_allowlist",
+            }) if is_b54_custody_policy_file else frozenset()
         ) | (
             frozenset({
                 "forbid_unsigned_envelopes",
@@ -9473,17 +9695,26 @@ def _rewrite_config_line_safely(
                     pos_j += 1
             if changed_f or changed_t:
                 updated = "".join(out_chunks)
-                _pol_tag = "ZK/FRI/Rollup/KZG policy (Wave B2.4)" if is_zk_b24_policy_file else "custody/governance policy (Wave B5.3/B6.3)"
+                _pol_tag = (
+                    "EIP-712/custody policy (Wave B5.4)"
+                    if is_b54_custody_policy_file
+                    else ("ZK/FRI/Rollup/KZG policy (Wave B2.4)" if is_zk_b24_policy_file else "custody/governance policy (Wave B5.3/B6.3)")
+                )
                 if changed_f:
                     notes.append(f"Harden {_pol_tag} guardrail to fail-closed false")
                 if changed_t:
                     notes.append(f"Harden {_pol_tag} guardrail to fail-closed true")
         elif not in_yaml_block_scalar:
             # YAML: strictly line-start anchored & outside `|`/`>` block scalars so doc prose is NEVER mutated!
-            _pol_tag = "ZK/FRI/Rollup/KZG policy (Wave B2.4)" if is_zk_b24_policy_file else "custody/governance policy (Wave B5.3/B6.3)"
+            _pol_tag = (
+                "Miniscript/Web3Signer custody policy (Wave B5.4)"
+                if is_b54_custody_policy_file
+                else ("ZK/FRI/Rollup/KZG policy (Wave B2.4)" if is_zk_b24_policy_file else "custody/governance policy (Wave B5.3/B6.3)")
+            )
             if _CUSTODY_SET_FALSE_KEYS:
+                _cf_pat = "|".join(re.escape(k) for k in sorted(_CUSTODY_SET_FALSE_KEYS))
                 _cf_yaml = re.compile(
-                    r'^(\s*(?:-\s+)?(?:"(?:' + "|".join(sorted(_CUSTODY_SET_FALSE_KEYS)) + r')"|\'(?:' + "|".join(sorted(_CUSTODY_SET_FALSE_KEYS)) + r')\'|(?:' + "|".join(sorted(_CUSTODY_SET_FALSE_KEYS)) + r'))\s*:\s*)(?:true|yes|on)(\s*)$',
+                    r'^(\s*(?:-\s+)?(?:"(?:' + _cf_pat + r')"|\'(?:' + _cf_pat + r')\'|(?:' + _cf_pat + r'))\s*:\s*)(?:true|yes|on)(\s*)$',
                     re.IGNORECASE,
                 )
                 m_cfy = _cf_yaml.match(updated)
@@ -9493,8 +9724,9 @@ def _rewrite_config_line_safely(
                 updated = f"{m_cfy.group(1)}false{m_cfy.group(2)}"
                 notes.append(f"Harden {_pol_tag} guardrail to fail-closed false")
             elif _CUSTODY_SET_TRUE_KEYS:
+                _ct_pat = "|".join(re.escape(k) for k in sorted(_CUSTODY_SET_TRUE_KEYS))
                 _ct_yaml = re.compile(
-                    r'^(\s*(?:-\s+)?(?:"(?:' + "|".join(sorted(_CUSTODY_SET_TRUE_KEYS)) + r')"|\'(?:' + "|".join(sorted(_CUSTODY_SET_TRUE_KEYS)) + r')\'|(?:' + "|".join(sorted(_CUSTODY_SET_TRUE_KEYS)) + r'))\s*:\s*)(?:false|no|off)(\s*)$',
+                    r'^(\s*(?:-\s+)?(?:"(?:' + _ct_pat + r')"|\'(?:' + _ct_pat + r')\'|(?:' + _ct_pat + r'))\s*:\s*)(?:false|no|off)(\s*)$',
                     re.IGNORECASE,
                 )
                 m_cty = _ct_yaml.match(updated)
@@ -9553,6 +9785,7 @@ _RULE_TO_STANDARD_FALLBACK: Dict[str, str] = {
     "sec-btc-extended-privkey": "compromised-private-key",
     "custody-eip7702-or-descriptor-weak": "secp256k1",
     "custody-psbt-hsm-mpc-weak": "secp256k1",
+    "custody-kms-signer-eip712-weak": "secp256k1",
     "governance-cbom-policy-weak": "cbom-policy-fail-open",
     "governance-admission-otel-weak": "k8s-vap-failure-policy-ignore",
 }
@@ -9774,8 +10007,18 @@ def generate_industry_remediation_plan(
                 )
             )
         )
-        # Keep `.json` scoped strictly to Wave B5.3 custody, Wave B6.3 governance, Wave B2.4 ZK DA, Wave B3.4 Consul & Wave B4.4 Keycloak JSON configs!
-        if is_json_file and not (is_custody_policy_file or is_gov_b63_policy_file or is_zk_b24_policy_file or is_consul_json_probe or is_keycloak_json_probe):
+        is_b54_custody_policy_file = (
+            path.suffix.lower() in {".yaml", ".yml", ".json"}
+            and bool(
+                re.search(
+                    r"(?:BitcoinMiniscriptVaultPolicy|socrateai\.eip712_permit2_signing_policy/v1|forbid_taproot_keypath|require_bip388_wallet_policy_registration|min_recovery_timelock_blocks|bip48_derivation_template|slashing-protection-enabled|tls-allow-any-client|allow-raw-blind-signing|require_domain_chain_id|forbid_unlimited_approvals|forbid_blind_eth_sign|forbid_set_approval_for_all|forbid_delegatecall_typed_data|forbid_eip7702_authorization_signing)",
+                    custody_probe_text,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        # Keep `.json` scoped strictly to Wave B5.3/B5.4 custody, Wave B6.3 governance, Wave B2.4 ZK DA, Wave B3.4 Consul & Wave B4.4 Keycloak JSON configs!
+        if is_json_file and not (is_custody_policy_file or is_b54_custody_policy_file or is_gov_b63_policy_file or is_zk_b24_policy_file or is_consul_json_probe or is_keycloak_json_probe):
             continue
         is_swanctl = path.name.lower() == "swanctl.conf" or (
             bool(re.search(r"\bconnections\s*\{", full_orig, re.IGNORECASE))
@@ -9891,6 +10134,7 @@ def generate_industry_remediation_plan(
         yaml_doc_is_dex_by_lineno: Dict[int, bool] = {}
         yaml_doc_is_argocd_cm_by_lineno: Dict[int, bool] = {}
         yaml_doc_is_flux_by_lineno: Dict[int, bool] = {}
+        yaml_doc_is_b54_by_lineno: Dict[int, bool] = {}
         yaml_block_scalar_lines: set = set()
         if path.suffix.lower() in {".yml", ".yaml"}:
             active_for_yaml = [
@@ -10025,6 +10269,16 @@ def generate_industry_remediation_plan(
                     )
                 )
                 doc_is_flux_repo = doc_is_flux and doc_kind in ("ocirepository", "gitrepository", "helmrepository", "bucket")
+                doc_is_b54 = (
+                    doc_kind == "bitcoinminiscriptvaultpolicy"
+                    or bool(
+                        re.search(
+                            r"^\s*['\"]?(?:forbid_taproot_keypath|require_bip388_wallet_policy_registration|min_recovery_timelock_blocks|bip48_derivation_template|slashing-protection-enabled|tls-allow-any-client|allow-raw-blind-signing|slashing-protection-db-url|tls-known-clients-file)['\"]?\s*:",
+                            doc_text_rw,
+                            re.IGNORECASE | re.MULTILINE,
+                        )
+                    )
+                )
                 for ev_lineno, ev_path, ev_val, ev_is_item in doc_evs:
                     yaml_events_by_lineno.setdefault(ev_lineno, []).append((ev_path, ev_val, ev_is_item))
                     yaml_doc_kind_by_lineno[ev_lineno] = doc_kind
@@ -10043,6 +10297,7 @@ def generate_industry_remediation_plan(
                     yaml_doc_is_dex_by_lineno[ev_lineno] = doc_is_dex
                     yaml_doc_is_argocd_cm_by_lineno[ev_lineno] = doc_is_argocd_cm
                     yaml_doc_is_flux_by_lineno[ev_lineno] = doc_is_flux_repo
+                    yaml_doc_is_b54_by_lineno[ev_lineno] = doc_is_b54
                     if ev_is_item and ev_val.strip().strip("\"'").strip().lower() == "tlsv1.3":
                         yaml_paths_with_tls13.add(ev_path)
         is_ovpn_file = (
@@ -10495,6 +10750,10 @@ def generate_industry_remediation_plan(
                 yaml_doc_is_dex=yaml_doc_is_dex_by_lineno.get(idx + 1, False),
                 yaml_doc_is_argocd_cm=yaml_doc_is_argocd_cm_by_lineno.get(idx + 1, False),
                 yaml_doc_is_flux=yaml_doc_is_flux_by_lineno.get(idx + 1, False),
+                kms_res_type=line_hcl_res,
+                is_b54_custody_policy_file=(
+                    is_b54_custody_policy_file if is_json_file else yaml_doc_is_b54_by_lineno.get(idx + 1, False)
+                ),
             )
             new_lines.append(rewritten)
             for n in line_notes:

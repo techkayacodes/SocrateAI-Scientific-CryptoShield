@@ -1,0 +1,23 @@
+# Plan B [P1.4 / Wave B5.4] — Institutional & Self-Custody Bitcoin BIP-380/388 Miniscript wsh() Vault Policy
+# Epistemic basis:
+#   - PEER_REVIEWED: Google QAI / Stanford / EF arXiv:2603.28846 (<500k physical qubits for exposed secp256k1 pubkeys)
+#   - OFFICIAL_POLICY: BIP-380 Output Descriptors, BIP-388 Wallet Policies, BIP-68 CSV Timelocks, BIP-360 P2MR readiness
+apiVersion: custody.socrateai.org/v1
+kind: BitcoinMiniscriptVaultPolicy
+metadata:
+  name: institutional-btc-miniscript-wsh-timelock-vault
+spec:
+  descriptor_wrapper: "wsh"
+  forbid_taproot_keypath: true
+  require_bip388_wallet_policy_registration: true
+  require_hardened_derivation_paths: true
+  bip48_derivation_template: "m/48'/0'/0'/2'"
+  min_active_quorum: 2
+  min_total_signers: 3
+  require_distinct_hardware_vendors: true
+  require_csv_relative_timelock: true
+  min_recovery_timelock_blocks: 4320
+  max_recovery_timelock_blocks: 52560
+  forbid_address_reuse: true
+  forbid_non_standard_miniscript: true
+  bip360_p2mr_migration_ready: true
