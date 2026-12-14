@@ -4,7 +4,8 @@ on:
   push:
     branches: [main, "wave/**"]
   pull_request:
-    branches: [main, "wave/**"]
+    # "fix/**": stacked PRs whose base is another fix branch get CI too (the filter matches the base).
+    branches: [main, "wave/**", "fix/**"]
 
 permissions:
   contents: read
