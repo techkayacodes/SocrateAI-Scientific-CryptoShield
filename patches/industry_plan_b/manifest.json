@@ -53,7 +53,7 @@
       "Ethereum EIP-4844 / PeerDAS KZG DA & FRI-WHIR PQC Transition Policy JSON"
     ],
     "B3_P1_VPN_IPsec": [
-      "Libreswan RFC 8784 Mandatory PPK",
+      "Libreswan RFC 8784 PPK (permit, then insist)",
       "StrongSwan swanctl.conf RFC 8784 PPK + RFC 9370 ML-KEM-1024",
       "Rosenpass Post-Quantum Hybrid PSK Sidecar for WireGuard",
       "WireGuard Coordinated PSK Rotator",
@@ -71,11 +71,11 @@
       "Nebula Zero-Trust Overlay Mesh (AES-256-GCM + Revocation Disconnect + Drop Firewall) YAML"
     ],
     "B4_P1_SSH_JWT_SupplyChain": [
-      "Python HS384/HS512/ES384 Guard (RFC 8725 \u00a73.11 header-injection reject)",
-      "Node.js HS384/HS512/ES384 Guard (RFC 8725 \u00a73.11 header-injection reject)",
+      "Python staged ES384/PS384/ML-DSA + single-verifier HS384 Guard (RFC 8725 \u00a73.11 header-injection reject)",
+      "Node.js staged ES384/PS384/ML-DSA + single-verifier HS384 Guard (RFC 8725 \u00a73.11 header-injection reject)",
       "OpenSSH 9.9+/10.0+ ML-KEM-768 Hybrid KEX + P-384 Cert Drop-In",
       "Fail-Closed OIDC / API Gateway ES384/PS384 JWKS Policy YAML",
-      "step-ssh P-384 CA",
+      "step-ssh SSH CA (P-384 or RSA-4096)",
       "Cosign Fail-Closed Dual-Sign Workflow",
       "OpenSSH 9.9+/10.0+ Client PQC Hybrid KEX + StrictHostKeyChecking Drop-In",
       "Git SSH P-384 Commit/Tag Signing & Object Integrity (.gitconfig)",

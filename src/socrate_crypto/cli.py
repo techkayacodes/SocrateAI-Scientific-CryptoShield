@@ -25,7 +25,7 @@ from typing import List, Optional
 from .ai_math_risk import ai_math_markdown_report, evaluate_all_deployed_algorithms
 from .attack_sim import run_all_attack_simulations
 from .bn254_migration import audit_bn254_directory
-from .cbom import build_cyclonedx_cbom
+from .cbom import _iter_certificate_sources, build_cyclonedx_cbom
 from .classical_models import (
     grobner_basis_pdp_scaling,
     simulate_semaev_s3_toy_curve,
@@ -575,6 +575,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             out["pem_audit"] = audit_pem_chain(args.pem)
         if args.dir:
             out["config_audit"] = audit_config_directory(args.dir)
+            # The config scan reads certificates as text only, so a P-256 issuing CA inside fullchain.pem or a DER
+            # .crt is never parsed there. Apply the same X.509 rules as --pem to every certificate file in the tree.
+            cert_audits = []
+            for rel_path, pem_text in _iter_certificate_sources(args.dir):
+                try:
+                    res = audit_pem_chain(pem_text)
+                except (ValueError, OSError) as exc:
+                    cert_audits.append({"file": rel_path, "error": str(exc)})
+                    continue
+                res["chain_file"] = rel_path
+                cert_audits.append({"file": rel_path, **res})
+            out["certificate_audits"] = cert_audits
+            out["certificate_finding_count"] = sum(len(a.get("findings", [])) for a in cert_audits)
         print(json.dumps(out, indent=2))
         return 0
 

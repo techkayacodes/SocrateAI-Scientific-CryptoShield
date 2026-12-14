@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+from _planb_intended import intended_fallback, unintended  # noqa: E402
 sys.path.insert(0, str(ROOT / "src"))
 
 # ---------------------------------------------------------------------------
@@ -1693,6 +1695,13 @@ class TestIndustryPlanBSolution(unittest.TestCase):
             # L1: Plan B kit passes SocrateAI's OWN config & BN254 self-audit cleanly!
             # (Only expected interim finding is ecc-bls12-381-pairing inside the explicit BLS12-381 EIP-2537 migration template.)
             rep_all = audit_config_directory(out)
+
+            # Compatible-profile fallbacks are intentional (findings P2/P4): classical groups are allowed only on a
+            # line that offers X25519MLKEM768 first, TLS 1.2 only in a file that also enables TLS 1.3, and the
+            # legacy JWS algs only on the guard's LEGACY_ASYMMETRIC_ALGS migration-stage line.
+            def _intended_fallback(f: dict) -> bool:
+                return intended_fallback(out, f)
+
             bad = [
                 f for f in rep_all["findings"]
                 if f["severity"] in ("CRITICAL", "HIGH")
@@ -1706,6 +1715,7 @@ class TestIndustryPlanBSolution(unittest.TestCase):
                         or "manifest.json" in f["location"]
                     )
                 )
+                and not _intended_fallback(f)
             ]
             self.assertEqual(bad, [], f"Plan B kit triggered unexpected CRITICAL/HIGH self-audit findings: {bad}")
             bn_self = audit_bn254_directory(out / "b2_bn254_zk")
@@ -1871,7 +1881,8 @@ class TestIndustryPlanBSolution(unittest.TestCase):
             self.assertIn("+ssl_protocols TLSv1.3;", diffs_by_file["nginx.conf"])
             # Negated -ssh-rsa untouched; PubkeyAcceptedAlgorithms deduplicated & inline comment preserved!
             self.assertNotIn("-ecdsa-sha2-nistp384", diffs_by_file["sshd_config"])
-            self.assertIn("+PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384 # legacy", diffs_by_file["sshd_config"])
+            # P1: ssh-rsa becomes rsa-sha2-512,rsa-sha2-256 (same RSA keys), ssh-dss is dropped, nothing moves to nistp384
+            self.assertIn("+PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256 # legacy", diffs_by_file["sshd_config"])
             self.assertIn("+      minVersion: VersionTLS13 # legacy traefik", diffs_by_file["traefik.yaml"])
             self.assertIn('+minVersion = "VersionTLS13"', diffs_by_file["traefik.toml"])
             # MEDIUM-1 (// HCL comment) + HIGH-2 (FS-2018-06) + HIGH-3 (PQ-2025-09 preserved, never downgraded!)
@@ -2919,7 +2930,8 @@ class TestPlanBWaveB1EmergencyAndBenchmarks(unittest.TestCase):
         cnf_path = ROOT / "patches/industry_plan_b/b1_webpki_proxies/openssl35_rfc10024_hybrid.cnf"
         cnf_text = cnf_path.read_text(encoding="utf-8")
         self.assertIn("Options      = -SessionTicket,ServerPreference", cnf_text)
-        self.assertIn("?X25519MLKEM768:?SecP384r1MLKEM1024:secp384r1:secp521r1", cnf_text)
+        # P2: hybrids first, classical fallbacks kept
+        self.assertIn("?X25519MLKEM768:?SecP384r1MLKEM1024:X25519:secp384r1:prime256v1", cnf_text)
         self.assertIn("rsa_pss_pss_sha384", cnf_text)
         self.assertIn("CipherString = @SECLEVEL=3", cnf_text)
 
@@ -3694,7 +3706,12 @@ class TestPlanBWaveB3VpnIpsecEmergency(unittest.TestCase):
         self.assertIn("ppk_required = yes", swan_txt)
         self.assertIn("/etc/swanctl/conf.d/ppk_site_ab.conf", swan_txt)
         self.assertNotIn("/etc/swanctl/ppk.d/", swan_txt)
-        self.assertIn("esp_proposals = aes256gcm16-ecp384-ke1_mlkem1024,aes256gcm16-ecp384", swan_txt)
+        # ke1_mlkem1024 is documented for StrongSwan 6.0+; the active proposals must load on 5.9 LTS (unknown names
+        # discard the whole connection there), with RFC 8784 mandatory PPK providing the post-quantum protection.
+        self.assertIn("#   esp_proposals = aes256gcm16-ecp384-ke1_mlkem1024,aes256gcm16-ecp384", swan_txt)
+        active = [ln for ln in swan_txt.splitlines() if not ln.lstrip().startswith("#")]
+        self.assertFalse(any("ke1_mlkem1024" in ln for ln in active), active)
+        self.assertIn("esp_proposals = aes256gcm16-ecp384", "\n".join(active))
         self.assertEqual(audit_config_directory(b3_dir)["finding_count"], 0)
 
         # 3. HIGH-1 regressions: never corrupt non-IKE keys or Nginx ssl_dhparam paths; deduplicate proposals;
@@ -3710,29 +3727,31 @@ class TestPlanBWaveB3VpnIpsecEmergency(unittest.TestCase):
             self.assertEqual(rw, untouched, f"Unexpectedly mutated non-IKE line: {untouched!r} -> {rw!r}")
             self.assertEqual(notes, [])
 
+        # Planner rule (docs/planner-and-matcher.md): MODP <= 2048 / RFC 5114 -> MODP-3072, deduplicated; never onto
+        # ECP-384 (that moves IKE into the ECDLP family); P-256 / dh19 is left as it is.
         self.assertEqual(
             _rewrite_config_line_safely("esp_proposals = aes256gcm16-dh22\n")[0],
-            "esp_proposals = aes256gcm16-ecp384\n",
+            "esp_proposals = aes256gcm16-modp3072\n",
         )
         self.assertEqual(
             _rewrite_config_line_safely("proposals = aes256gcm16-prfsha384-modp2048-ecp384\n")[0],
-            "proposals = aes256gcm16-prfsha384-ecp384\n",
+            "proposals = aes256gcm16-prfsha384-modp3072-ecp384\n",
         )
         self.assertEqual(
             _rewrite_config_line_safely("proposals = aes256gcm16-prfsha384-modp1024-modp2048\n")[0],
-            "proposals = aes256gcm16-prfsha384-ecp384\n",
+            "proposals = aes256gcm16-prfsha384-modp3072\n",
         )
         self.assertEqual(
             _rewrite_config_line_safely("proposals = aes256gcm16-prfsha384-ecp256\n")[0],
-            "proposals = aes256gcm16-prfsha384-ecp384\n",
+            "proposals = aes256gcm16-prfsha384-ecp256\n",
         )
         self.assertEqual(
             _rewrite_config_line_safely("ike=aes_gcm_c256-sha2_384;dh14;dh22\n")[0],
-            "ike=aes_gcm_c256-sha2_384;dh20\n",
+            "ike=aes_gcm_c256-sha2_384;dh15\n",
         )
         self.assertEqual(
             _rewrite_config_line_safely("phase2alg=aes_gcm_c256-null;dh19\n")[0],
-            "phase2alg=aes_gcm_c256-null;dh20\n",
+            "phase2alg=aes_gcm_c256-null;dh19\n",
         )
 
         # 4. HIGH-2 & MEDIUM-2: Detect StrongSwan version=1/0, ppk=permit, ikev2=permit/propose, ppk_required=0,
@@ -3776,7 +3795,9 @@ class TestPlanBWaveB3VpnIpsecEmergency(unittest.TestCase):
 
             dh_hits = [f for f in rep["findings"] if f["rule_id"] == "crypto-deprecated-dh-ike"]
             p256_hits = [f for f in rep["findings"] if f["rule_id"] == "ecc-p256-standalone"]
-            self.assertGreaterEqual(len(dh_hits), 8, f"Expected >= 8 deprecated VPN/IKE findings, got {dh_hits}")
+            # `ppk=permit` is the first PPK stage (permit, then insist), not a disabled PPK: it is no longer reported.
+            self.assertGreaterEqual(len(dh_hits), 7, f"Expected >= 7 deprecated VPN/IKE findings, got {dh_hits}")
+            self.assertNotIn("ppk=permit", {f["matched_token"] for f in dh_hits})
             self.assertGreaterEqual(len(p256_hits), 2, f"Expected dh19 + ecp256 findings, got {p256_hits}")
 
             plan = generate_industry_remediation_plan(d)
@@ -3784,13 +3805,16 @@ class TestPlanBWaveB3VpnIpsecEmergency(unittest.TestCase):
             all_diffs = "\n".join(x["unified_diff"] for x in plan["dry_run_patch_diffs"])
             self.assertIn("keyexchange=ikev2 # legacy", all_diffs)
             self.assertIn("ikev2=insist", all_diffs)
-            self.assertIn("ppk=insist", all_diffs)
-            self.assertIn("ike=aes256-sha2_256;dh20", all_diffs)
-            self.assertIn("esp=aes256-sha2_256;dh20", all_diffs)
-            self.assertIn("phase2alg=aes_gcm_c256-null;dh20", all_diffs)
+            # PPK is staged (permit, then insist by hand once both peers confirm): never forced to insist / required.
+            self.assertNotIn("ppk=insist", all_diffs)
+            self.assertNotIn("ppk_required = yes", all_diffs)
+            # MODP <= 2048 and RFC 5114 groups -> MODP-3072 (non-ECC fallback), never onto ECP-384; dh19 is left alone.
+            self.assertIn("ike=aes256-sha2_256;dh15", all_diffs)
+            self.assertIn("esp=aes256-sha2_256;modp3072", all_diffs)
+            self.assertNotIn("dh20", all_diffs)
+            self.assertNotIn("ecp384", all_diffs)
             self.assertIn("version = 2", all_diffs)
-            self.assertIn("proposals = aes256gcm16-prfsha384-ecp384", all_diffs)
-            self.assertIn("ppk_required = yes", all_diffs)
+            self.assertIn("proposals = aes256gcm16-prfsha384-modp3072-ecp256", all_diffs)
             # Strictly read-only dry-run: original files untouched
             self.assertIn("keyexchange=ikev1", (d / "ipsec_legacy.conf").read_text(encoding="utf-8"))
             self.assertIn("version = 1", (d / "swanctl.conf").read_text(encoding="utf-8"))
@@ -3989,7 +4013,7 @@ class TestPlanBWaveB4SshJwtSupplyChainEmergency(unittest.TestCase):
 
             # B4 directory passes SocrateAI's own config auditor with ZERO findings!
             b4_rep = audit_config_directory(b4_dir)
-            self.assertEqual(b4_rep["finding_count"], 0, f"Unexpected B4 template findings: {b4_rep['findings']}")
+            self.assertEqual(unintended(b4_dir, b4_rep["findings"]), [], f"Unexpected B4 template findings: {b4_rep['findings']}")
 
             # RFC 8725 §3.11 fail-closed header key-injection rejection in Python AND Node.js guards
             spec = importlib.util.spec_from_file_location("jwt_guard_b4", b4_dir / "jwt_es384_hs384_guard.py")
@@ -4119,8 +4143,10 @@ class TestPlanBWaveB4SshJwtSupplyChainEmergency(unittest.TestCase):
             self.assertNotIn("clean_non_ssh.conf", diffs_by_file)
 
             ssh_diff = diffs_by_file["sshd_config"]
-            self.assertIn("+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,ecdh-sha2-nistp384 # legacy kex", ssh_diff)
-            self.assertIn("+HostKeyAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384", ssh_diff)
+            # Non-lockout planner rule: hybrids are prepended and existing KEX entries kept as fallbacks; ssh-rsa becomes
+            # rsa-sha2-512,rsa-sha2-256 (same RSA keys) and Ed25519 / P-256 host keys are not swapped for nistp384.
+            self.assertIn("+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,diffie-hellman-group-exchange-sha256,curve25519-sha256,ecdh-sha2-nistp256 # legacy kex", ssh_diff)
+            self.assertIn("+HostKeyAlgorithms ecdsa-sha2-nistp256-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sha2-256", ssh_diff)
             self.assertIn("+Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com", ssh_diff)
             self.assertIn("+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com", ssh_diff)
             # Negation directive MUST remain untouched!
@@ -4236,8 +4262,8 @@ class TestPlanBWaveB4SshJwtSupplyChainEmergency(unittest.TestCase):
             self.assertIn("etc/ssh/sshd_config.d/10-ciphers.conf", diffs_by_file)
             self.assertNotIn("etc/ssh/sshd_config.d/20-negations.conf", diffs_by_file)
             d10 = diffs_by_file["etc/ssh/sshd_config.d/10-ciphers.conf"]
-            self.assertIn("+KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512,ecdh-sha2-nistp384", d10)
-            self.assertIn("+HostKeyAlgorithms=ecdsa-sha2-nistp384", d10)
+            self.assertIn("+KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,diffie-hellman-group-exchange-sha256,curve25519-sha256", d10)
+            self.assertIn("+HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp256", d10)
             self.assertIn('+Ciphers="aes256-gcm@openssh.com,chacha20-poly1305@openssh.com"', d10)
             self.assertIn("+MACs=hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com", d10)
 
@@ -5017,7 +5043,7 @@ class TestRex004DataTierTls13PostgreSqlRedisKafka(unittest.TestCase):
             # 2. All 11 B1 templates (including PostgreSQL, Redis/Valkey, Kafka) MUST self-audit with 0 findings
             b1_dir = kit_out / "b1_webpki_proxies"
             b1_audit = audit_config_directory(b1_dir)
-            self.assertEqual(b1_audit["finding_count"], 0, f"Unexpected B1 findings: {b1_audit['findings']}")
+            self.assertEqual(unintended(b1_dir, b1_audit["findings"]), [], f"Unexpected B1 findings: {b1_audit['findings']}")
 
             # 3. Positive detection + safe dry-run remediation diffs across legacy PostgreSQL, Redis/Valkey & Kafka
             legacy_dir = root / "legacy_data_tier"
@@ -5722,10 +5748,10 @@ class TestRex006OssStacksTls13(unittest.TestCase):
             # 2. All 17 B1 templates & 6 B4 templates self-audit with 0 findings + JS/PY syntax verified
             b1_dir = kit_out / "b1_webpki_proxies"
             b1_audit = audit_config_directory(b1_dir)
-            self.assertEqual(b1_audit["finding_count"], 0, f"Unexpected B1 findings: {b1_audit['findings']}")
+            self.assertEqual(unintended(b1_dir, b1_audit["findings"]), [], f"Unexpected B1 findings: {b1_audit['findings']}")
             self.assertGreaterEqual(b1_audit["files_scanned"], 17)
             b4_audit = audit_config_directory(kit_out / "b4_ssh_jwt_supplychain")
-            self.assertEqual(b4_audit["finding_count"], 0, f"Unexpected B4 findings: {b4_audit['findings']}")
+            self.assertEqual(unintended(kit_out / "b4_ssh_jwt_supplychain", b4_audit["findings"]), [], f"Unexpected B4 findings: {b4_audit['findings']}")
 
             py_compile.compile(str(b1_dir / "gunicorn_uvicorn_tls13_p384.py"), doraise=True)
             if shutil.which("node"):
@@ -6553,7 +6579,7 @@ class TestPlanBWaveB12EnterpriseRuntimes(unittest.TestCase):
             # 1. All 23 B1 templates (incl. 5 new Wave B1.2 templates) pass self-audit with 0 findings
             b1_dir = kit_out / "b1_webpki_proxies"
             b1_audit = audit_config_directory(b1_dir)
-            self.assertEqual(b1_audit["finding_count"], 0, f"Unexpected B1 self-audit findings: {b1_audit['findings']}")
+            self.assertEqual(unintended(b1_dir, b1_audit["findings"]), [], f"Unexpected B1 self-audit findings: {b1_audit['findings']}")
 
             for rel_name, required_tokens in (
                 ("spring_boot_tomcat_tls13_p384.yml", ("TLSv1.3", "TLS_AES_256_GCM_SHA384", "X25519MLKEM768", "secp384r1")),
@@ -7728,7 +7754,7 @@ class TestPlanBWaveB42SupplyChainSshPq(unittest.TestCase):
                 self.assertTrue((b4_dir / fname).is_file(), f"Missing B4.2 template: {fname}")
 
             rep = audit_config_directory(b4_dir)
-            self.assertEqual(rep["finding_count"], 0, f"Unexpected B4 self-audit findings: {rep['findings']}")
+            self.assertEqual(unintended(b4_dir, rep["findings"]), [], f"Unexpected B4 self-audit findings: {rep['findings']}")
 
             # Verify `.gitconfig` template parses cleanly with real `git config --file ... --list`
             proc = subprocess.run(
@@ -8944,7 +8970,7 @@ class TestPlanBWaveB13CloudGatewaysDotNet(unittest.TestCase):
                 self.assertTrue((b1_dir / fname).is_file(), f"Missing B1.3 template: {fname}")
 
             rep_b1 = audit_config_directory(b1_dir)
-            self.assertEqual(rep_b1["finding_count"], 0, f"Unexpected B1 self-audit findings: {rep_b1['findings']}")
+            self.assertEqual(unintended(b1_dir, rep_b1["findings"]), [], f"Unexpected B1 self-audit findings: {rep_b1['findings']}")
 
             # Adversarial fixture across GCP, Azure, Kong & C#/.NET (with comment isolation controls)
             adv = Path(td) / "adv"
@@ -10591,7 +10617,7 @@ class TestPlanBWaveB43CiOidcSupplyChainSigning(unittest.TestCase):
 
             # 0 self-audit findings across all 14 B4 templates
             b4_rep = audit_config_directory(b4_dir)
-            self.assertEqual(b4_rep["finding_count"], 0, b4_rep["findings"])
+            self.assertEqual(unintended(b4_dir, b4_rep["findings"]), [], b4_rep["findings"])
 
         # Standard Matcher verification
         for alias in (
@@ -12273,7 +12299,7 @@ class TestPlanBWaveB14EdgeCertmgrGatewayEtcd(unittest.TestCase):
 
             # 0 self-audit findings across all 31 B1 templates!
             b1_rep = audit_config_directory(b1_dir)
-            self.assertEqual(b1_rep["finding_count"], 0, b1_rep["findings"])
+            self.assertEqual(unintended(b1_dir, b1_rep["findings"]), [], b1_rep["findings"])
 
         for alias in (
             "edge-certmgr-gateway-etcd-weak",
@@ -13922,7 +13948,7 @@ class TestPlanBWaveB44OidcKeycloakDexArgoCdFlux(unittest.TestCase):
             self.assertEqual(manifest["file_count"], 100)
             self.assertEqual(manifest["kit_version"], "2.24.0-planb-wave-b4-oidc-keycloak-dex-argocd-flux")
             rep_b4 = audit_config_directory(out / "b4_ssh_jwt_supplychain")
-            self.assertEqual(rep_b4["findings"], [], rep_b4["findings"])
+            self.assertEqual(unintended(out / "b4_ssh_jwt_supplychain", rep_b4["findings"]), [], rep_b4["findings"])
 
         for tok in (
             "idp-gitops-signing-policy-weak",
