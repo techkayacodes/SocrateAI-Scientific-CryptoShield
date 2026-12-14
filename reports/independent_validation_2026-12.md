@@ -1,6 +1,6 @@
 # Independent Validation of SocrateAI-Scientific-CryptoShield (December 2026)
 
-*Validation date: 9 December 2026. Baseline: `v2.0.2`. Status of fixes: planned in the `v2.1.0` release series.*
+*Validation date: 9 December 2026. Baseline: `v2.0.2` (rebased onto `v2.24.0` on 14 December 2026). Status of fixes: planned in the `v2.25.0` release series.*
 
 This is the first external review of the project. Earlier "red-team", "3-loop" and "4-loop" sign-offs recorded in this repository were internal reviews by the authors' AI agents (`.agents/agents/`); no external audit had been performed before this one.
 
@@ -37,7 +37,7 @@ No test was run against live third-party systems.
 
 ## 4. Findings
 
-Severity scale: CRITICAL, MAJOR, MINOR; "Note" marks wording-only items. Change sets in the `v2.1.0` series: **A** wire policy, **B** evidence tiers, mathematics and claims, **C** detectors and threat feed, **D** planner and recommendations.
+Severity scale: CRITICAL, MAJOR, MINOR; "Note" marks wording-only items. Change sets in the `v2.25.0` series: **A** wire policy, **B** evidence tiers, mathematics and claims, **C** detectors and threat feed, **D** planner and recommendations.
 
 ### 4.1 Wire policy (availability)
 

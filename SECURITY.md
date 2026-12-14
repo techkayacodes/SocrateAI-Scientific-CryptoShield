@@ -33,7 +33,7 @@ CryptoShield `v2.0.0` provides a **hardened first-level cryptographic shield dep
 
 | Version | Security Support Status |
 | :--- | :--- |
-| **`v2.1.0`** (planned) | Release series addressing the December 2026 independent validation |
+| **`v2.25.0`** (planned) | Release series addressing the December 2026 independent validation |
 | **`v2.0.x`** | **Active** — security patches and signed Threat-Intel Feed updates |
 | `v1.6.0-leak-shield` | Superseded by `v2.0.0` (upgrade recommended for hardened Docker QUIC/core-dump defaults & cloud quickstart) |
 | `< v1.6.0` | Upgrade to `v2.0.0` |

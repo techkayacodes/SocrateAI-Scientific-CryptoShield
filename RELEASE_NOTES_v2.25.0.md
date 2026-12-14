@@ -1,15 +1,15 @@
-# SocrateAI Scientific CryptoShield `v2.1.0` — Release Notes (draft)
+# SocrateAI Scientific CryptoShield `v2.25.0` — Release Notes (draft)
 
-**Release Tag:** `v2.1.0` (draft; the maintainer will finalise these notes when the release is cut)
+**Release Tag:** `v2.25.0` (draft; the maintainer will finalise these notes when the release is cut)
 **License:** MIT
 
-`v2.1.0` responds to the first external review of the project, the December 2026 independent
+`v2.25.0` responds to the first external review of the project, the December 2026 independent
 validation ([`reports/independent_validation_2026-12.md`](reports/independent_validation_2026-12.md)).
 Earlier "red-team APPROVED" sign-offs were internal reviews by the authors' AI agents; no external
 audit had been performed before this validation.
 
 The changes below are **planned in this release series** across four change sets. Each is
-developed on its own branch; items are only part of `v2.1.0` once that branch is merged.
+developed on its own branch; items are only part of `v2.25.0` once that branch is merged.
 
 ## Change set A — wire policy and availability (`fix/wire-policy-availability`), findings W1–W7
 
