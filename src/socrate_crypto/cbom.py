@@ -23,6 +23,7 @@ import datetime
 import hashlib
 import importlib.metadata
 import json
+import re
 import subprocess
 import tomllib
 import uuid
@@ -472,15 +473,56 @@ def _iter_certificate_sources(target_dir: Path) -> List[Tuple[str, str]]:
                 out.append((rel.as_posix(), text))
             continue
         if path.suffix.lower() in _DER_CERT_SUFFIXES and raw[:1] == b"\x30":
-            try:
-                _x509_der_details(raw)
-            except (ValueError, IndexError, UnicodeDecodeError):
-                continue
-            end = _der_tlv(raw, 0)[2]
-            b64 = base64.b64encode(raw[:end]).decode("ascii")
-            body = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
-            out.append((rel.as_posix(), f"-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"))
+            pem = _der_cert_to_pem(raw)
+            if pem is not None:
+                out.append((rel.as_posix(), pem))
+            continue
+        if path.suffix.lower() in _EMBEDDED_CERT_SUFFIXES:
+            out.extend(_iter_embedded_certificates(rel.as_posix(), raw))
     return out
+
+
+# Kubernetes/OpenShift `kubernetes.io/tls` Secrets, ConfigMaps, webhook/APIService `caBundle`, Helm values and
+# GitOps manifests carry certificates base64-encoded under keys such as `tls.crt`, `ca.crt` or `caBundle`.
+_EMBEDDED_CERT_SUFFIXES = frozenset({".yaml", ".yml", ".json"})
+_EMBEDDED_CERT_RE = re.compile(
+    r"""["']?([A-Za-z0-9_.-]*(?:\.crt|\.pem|\.cer|caBundle|[Cc]ertificate|[Cc]ert))["']?\s*:\s*["']?([A-Za-z0-9+/]{200,}={0,2})"""
+)
+
+
+def _der_cert_to_pem(der: bytes) -> Optional[str]:
+    try:
+        _x509_der_details(der)
+        end = _der_tlv(der, 0)[2]
+    except (ValueError, IndexError, UnicodeDecodeError):
+        return None
+    b64 = base64.b64encode(der[:end]).decode("ascii")
+    body = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+    return f"-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"
+
+
+def _iter_embedded_certificates(rel: str, raw: bytes) -> List[Tuple[str, str]]:
+    """Certificates stored base64-encoded (PEM text or DER) as YAML/JSON values -> `[(rel:line#key, pem_text)]`."""
+    found: List[Tuple[str, str]] = []
+    text = raw.decode("utf-8", errors="ignore")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for m in _EMBEDDED_CERT_RE.finditer(line):
+            try:
+                decoded = base64.b64decode(m.group(2), validate=True)
+            except (ValueError, binascii.Error):
+                continue
+            if b"CERTIFICATE-----" in decoded:
+                pem = decoded.decode("utf-8", errors="ignore")
+                if not _split_pem_blocks(pem):
+                    continue
+            elif decoded[:1] == b"\x30":
+                pem = _der_cert_to_pem(decoded)
+                if pem is None:
+                    continue
+            else:
+                continue
+            found.append((f"{rel}:{lineno}#{m.group(1)}", pem))
+    return found
 
 
 def build_cyclonedx_cbom(
