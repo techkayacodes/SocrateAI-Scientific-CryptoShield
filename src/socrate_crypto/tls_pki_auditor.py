@@ -187,6 +187,7 @@ SCANNABLE_EXTENSIONS = {
     ".rs", ".sol", ".cairo", ".java", ".kt", ".kts", ".cs", ".c", ".cpp", ".h",
     ".conf", ".cnf", ".cf", ".cfg", ".ini", ".ovpn", ".gitconfig", ".desc", ".rego", ".yaml", ".yml", ".json", ".hujson", ".toml", ".tf", ".hcl", ".nginx",
     ".env", ".sh", ".txt", ".properties", ".xml", ".pem", ".key", ".crt",
+    ".security",  # JDK java.security and -Djava.security.properties override files (jdk.tls.namedGroups, ...)
 }
 
 SCANNABLE_BASENAMES = {
@@ -1347,6 +1348,13 @@ _KAFKA_NO_CLIENT_AUTH_RE = re.compile(
     re.IGNORECASE,
 )
 # REX-006: Top OSS Web / Runtime / Data-Tier TLS 1.3 & Verification checks (PHP, MySQL/MariaDB, MongoDB, RabbitMQ, Node.js, Python)
+# E-6: JDK security-property deny-lists (java.security / -Djava.security.properties files) NAME the algorithms they
+# forbid, e.g. `jdk.tls.disabledAlgorithms=SSLv3, TLSv1, ... \` with backslash continuations; never report them.
+_JDK_DENYLIST_RE = re.compile(
+    r"^\s*jdk\.(?:tls|certpath|jar|xml\.dsig\.secureValidationPolicy|security\.legacyAlgorithms|tls\.legacyAlgorithms)"
+    r"(?:\.disabledAlgorithms)?\s*[=:]",
+    re.IGNORECASE,
+)
 _MONGO_DISABLED_PROTOS_RE = re.compile(
     r"^\s*(?:net\.(?:tls|ssl)\.)?disabledProtocols\s*[:=]\s*['\"]?(?:TLS1_[012](?:\s*,\s*TLS1_[012])*|TLSv1\.[012](?:\s*,\s*TLSv1\.[012])*|none)['\"]?\s*$",
     re.IGNORECASE,
@@ -3072,6 +3080,7 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
         _SSH_MAC_NEGATION_RE = re.compile(r"^\s*MACs(?:\s*=\s*|\s+)['\"]?-", re.IGNORECASE)
         yaml_deny_indent: Optional[int] = None
         in_json_deny_arr = False
+        in_jdk_deny = False
         is_ovpn_config_file = (
             file_ext_l in {".ovpn", ".gitconfig"}
             or path.name.lower() in {".gitconfig", "gitconfig"}
@@ -3156,6 +3165,14 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                     elif active.rstrip().endswith("[") and _JWT_DENY_ARR_START_RE.search(active):
                         in_json_deny_arr = True
 
+            # E-6: JDK deny-list line, or a backslash continuation of one.
+            jdk_deny_line = False
+            if active and active.strip() and (in_jdk_deny or _JDK_DENYLIST_RE.match(active)):
+                jdk_deny_line = True
+                in_jdk_deny = active.rstrip().endswith("\\")
+            else:
+                in_jdk_deny = False
+
             # Scan line in bounded overlapping chunks so >65 KiB minified lines CANNOT evade detection
             # while active-only rules strictly use already-comment-stripped `active` (Loop 3 LOW-1)!
             seen_rule_tokens: set = set()
@@ -3172,6 +3189,8 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                     jwt_masked_chunk = _JWT_DENY_INLINE_RE.sub("", active_chunk)
                     for rule_id, sev, std, rx, summary, remediation in compiled_rules:
                         if rule_id == "sec-hardcoded-private-key" or is_sol:
+                            continue
+                        if jdk_deny_line and not rule_id.startswith("sec-"):
                             continue
                         if rule_id == "tls-legacy-protocol" and (
                             cf_origin_tls12_only_re.match(active_chunk)
