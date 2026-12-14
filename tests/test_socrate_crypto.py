@@ -3678,7 +3678,12 @@ class TestPlanBWaveB3VpnIpsecEmergency(unittest.TestCase):
         self.assertIn("ppk_required = yes", swan_txt)
         self.assertIn("/etc/swanctl/conf.d/ppk_site_ab.conf", swan_txt)
         self.assertNotIn("/etc/swanctl/ppk.d/", swan_txt)
-        self.assertIn("esp_proposals = aes256gcm16-ecp384-ke1_mlkem1024,aes256gcm16-ecp384", swan_txt)
+        # ke1_mlkem1024 is documented for StrongSwan 6.0+; the active proposals must load on 5.9 LTS (unknown names
+        # discard the whole connection there), with RFC 8784 mandatory PPK providing the post-quantum protection.
+        self.assertIn("#   esp_proposals = aes256gcm16-ecp384-ke1_mlkem1024,aes256gcm16-ecp384", swan_txt)
+        active = [ln for ln in swan_txt.splitlines() if not ln.lstrip().startswith("#")]
+        self.assertFalse(any("ke1_mlkem1024" in ln for ln in active), active)
+        self.assertIn("esp_proposals = aes256gcm16-ecp384", "\n".join(active))
         self.assertEqual(audit_config_directory(b3_dir)["finding_count"], 0)
 
         # 3. HIGH-1 regressions: never corrupt non-IKE keys or Nginx ssl_dhparam paths; deduplicate proposals;
