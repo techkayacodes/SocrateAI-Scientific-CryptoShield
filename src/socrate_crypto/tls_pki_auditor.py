@@ -3235,7 +3235,9 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                     left_ctx, right_ctx = _local_field_context(chunk, m.start(), m.end())
                     local_ctx = left_ctx + " " + right_ctx
                     is_explicit_priv = bool(_EXPLICIT_SECRET_KEY_RE.search(left_ctx))
-                    if is_explicit_priv or (_HEX_SECRET_CTX_RE.search(local_ctx) and not _PUBLIC_DIGEST_CTX_RE.search(local_ctx)):
+                    # D6: `RANDOM_SEED = "<sha256 hex>"`, `rng_seed`, `test_seed`... are not secrets.
+                    secret_ctx = _NONSECRET_SEED_CTX_RE.sub(" ", local_ctx)
+                    if is_explicit_priv or (_HEX_SECRET_CTX_RE.search(secret_ctx) and not _PUBLIC_DIGEST_CTX_RE.search(local_ctx)):
                         dedup = ("sec-raw-hex-private-key", hex_digits[:16])
                         if dedup in seen_rule_tokens:
                             continue
