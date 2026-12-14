@@ -73,21 +73,33 @@ app.example.com {
 }
 """
 
-HAPROXY_P384_TLS13_CFG = """# Plan B [P0.1] — HAProxy 3.x TLS 1.3 + RFC 10024 Hybrid Key Exchange (compatible profile)
+HAPROXY_P384_TLS13_CFG = """# Plan B [P0.1] — HAProxy 2.6+ TLS 1.3 + RFC 10024 Hybrid Key Exchange (compatible profile)
 # Key exchange: X25519MLKEM768 is offered FIRST; X25519/secp384r1/prime256v1 stay as fallbacks.
-# Version gate: X25519MLKEM768 needs HAProxy linked against OpenSSL >= 3.5 (check `haproxy -vv | grep -i openssl`);
-# validate with `haproxy -c -f /etc/haproxy/haproxy.cfg` (unknown group names fail the check).
+# Version gates (`.if` blocks, HAProxy >= 2.6): X25519MLKEM768 is only set when HAProxy runs on OpenSSL >= 3.5, because
+# an unknown group name is a fatal load error (even with the `?` prefix) on OpenSSL 3.0, e.g. Ubuntu 24.04 / RHEL 9.
+# `ssl-default-server-curves` (backend side) only exists in HAProxy >= 3.0; HAProxy 2.8 LTS rejects the keyword.
+# Check what you run with `haproxy -vv | grep -i openssl`, then validate with `haproxy -c -f /etc/haproxy/haproxy.cfg`.
 # TLS 1.2 stays enabled with forward-secret AEAD suites only (ECDHE + AES-GCM / ChaCha20-Poly1305).
 # Strict TLS 1.3-only variant: `ssl-min-ver TLSv1.3`, once client telemetry shows no TLS 1.2 handshakes.
 global
     ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
     ssl-default-bind-ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
     ssl-default-bind-ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
-    ssl-default-bind-curves X25519MLKEM768:X25519:secp384r1:prime256v1
+    .if openssl_version_atleast(3.5.0)
+        ssl-default-bind-curves X25519MLKEM768:X25519:secp384r1:prime256v1
+    .else
+        ssl-default-bind-curves X25519:secp384r1:prime256v1
+    .endif
     ssl-default-server-options ssl-min-ver TLSv1.2 no-tls-tickets
     ssl-default-server-ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
     ssl-default-server-ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
-    ssl-default-server-curves X25519MLKEM768:X25519:secp384r1:prime256v1
+    .if version_atleast(3.0)
+        .if openssl_version_atleast(3.5.0)
+            ssl-default-server-curves X25519MLKEM768:X25519:secp384r1:prime256v1
+        .else
+            ssl-default-server-curves X25519:secp384r1:prime256v1
+        .endif
+    .endif
 
 defaults
     mode http
@@ -3634,15 +3646,17 @@ jobs:
           cosign sign-blob --yes --key "$KMS_P384_KEY_URI" --output-signature "${ARTIFACT}.p384.sig" "$ARTIFACT"
 """
 
-SSHD_PQC_HYBRID_P384_CONF = """# Plan B [P1.2 / Wave B4] — OpenSSH 9.9+/10.0+ Post-Quantum Hybrid KEX + P-384 Short-Lived Certificate Drop-In
+SSHD_PQC_HYBRID_P384_CONF = """# Plan B [P1.2 / Wave B4] — OpenSSH 8.5+ (ML-KEM on 9.9+) Post-Quantum Hybrid KEX + P-384 Short-Lived Certificate Drop-In
 # IMPORTANT (OpenSSH first-match-wins): Deploy to `/etc/ssh/sshd_config.d/00-socrate-planb-pqc.conf` (prefix `00-`,
 # NOT `99-`) so earlier distro/cloud drop-ins (e.g., `50-cloud-init.conf`) cannot silently override these directives!
-# OpenSSH version note: `mlkem768x25519-sha256` and unqualified `sntrup761x25519-sha512` require OpenSSH 9.9+.
-# For OpenSSH 9.0–9.8 (where unknown KEX names cause `sshd -t` to fail), use:
-#   KexAlgorithms sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
+# OpenSSH version gate: an unknown KEX name is a FATAL `sshd -t` error (sshd will not start, even with the `^` prefix).
+# The active line below loads on OpenSSH >= 8.5 (Ubuntu 22.04/24.04, Debian 12, RHEL 9) and negotiates the
+# sntrup761x25519 post-quantum hybrid; ecdh-sha2-nistp384 keeps every OpenSSH >= 5.7 and PuTTY client connected.
+# On OpenSSH >= 9.9 (`ssh -V`), replace it with the ML-KEM hybrid first:
+#   KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
 # Always validate via `sshd -t` before reloading!
 
-KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
+KexAlgorithms sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
 Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
 
@@ -3653,7 +3667,8 @@ HostCertificate /etc/ssh/ssh_host_ecdsa_p384_key-cert.pub
 TrustedUserCAKeys /etc/ssh/ssh_user_ca_p384.pub
 
 HostKeyAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
-PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
+# User keys: ed25519 stays accepted so existing users are not locked out; move them to P-384 certificates over time.
+PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
 CASignatureAlgorithms ecdsa-sha2-nistp384,rsa-sha2-512
 RequiredRSASize 3072
 
@@ -4703,19 +4718,22 @@ TAILSCALE_HEADSCALE_ZTNA_ACL_JSON = """{
 # Plan B Wave B4.2 — OpenSSH Client PQC, Git SSH P-384 Signing & Supply-Chain Policy
 # ---------------------------------------------------------------------------
 
-SSH_CLIENT_PQC_HYBRID_P384_CONF = """# Plan B [P1.2 / Wave B4.2] — OpenSSH 9.9+/10.0+ Client Post-Quantum Hybrid KEX + P-384 Hardening Drop-In
+SSH_CLIENT_PQC_HYBRID_P384_CONF = """# Plan B [P1.2 / Wave B4.2] — OpenSSH 8.5+ (ML-KEM on 9.9+) Client Post-Quantum Hybrid KEX + P-384 Hardening Drop-In
 # Epistemic basis: OFFICIAL_POLICY (NSA PP-26-4956 Action 2, CNSA 2.0, CVE-2023-48795 Terrapin mitigation).
 # Deploy to `/etc/ssh/ssh_config.d/00-socrate-planb-pqc.conf` (prefix `00-` for OpenSSH first-match-wins)
 # or include at the top of `~/.ssh/config`.
-# OpenSSH 9.0-9.8 compatibility: replace KexAlgorithms with `sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384`.
+# OpenSSH version gate: an unknown KEX name makes EVERY `ssh` command fail under `Host *`. The active line loads on
+# OpenSSH >= 8.5 and negotiates the sntrup761x25519 hybrid. On OpenSSH >= 9.9 (`ssh -V`) use the ML-KEM hybrid first:
+#   KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
+# ed25519 host and user keys stay accepted so existing servers and keys keep working; migrate them to P-384 over time.
 # Validate syntax cleanly via `ssh -G -F /etc/ssh/ssh_config.d/00-socrate-planb-pqc.conf example.internal`.
 
 Host *
-    KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
+    KexAlgorithms sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
     Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com
     MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
-    HostKeyAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
-    PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
+    HostKeyAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
+    PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
     CASignatureAlgorithms ecdsa-sha2-nistp384,rsa-sha2-512
     RequiredRSASize 3072
     StrictHostKeyChecking yes

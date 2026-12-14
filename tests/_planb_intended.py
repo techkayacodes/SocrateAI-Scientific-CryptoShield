@@ -4,7 +4,9 @@ The templates follow the planner's compatible profile (see docs/planner-and-matc
 - B1 proxies offer X25519MLKEM768 first and keep X25519 / secp384r1 / P-256 as fallbacks, so a classical
   group is intended only on a line (or a YAML list within 4 lines) that also offers X25519MLKEM768;
 - TLS 1.2 forward-secret AEAD stays enabled only in a file that also enables TLS 1.3;
-- the JWT guards name the legacy JWS algorithms only on their LEGACY_ASYMMETRIC_ALGS migration-stage line.
+- the JWT guards name the legacy JWS algorithms only on their LEGACY_ASYMMETRIC_ALGS migration-stage line;
+- the B4 SSH drop-ins keep ssh-ed25519 host/user keys accepted (removing them locks existing users and servers out,
+  verified on OpenSSH 9.6), only on a key-algorithm line that also offers ecdsa-sha2-nistp384.
 Anything else is still reported.
 """
 
@@ -16,6 +18,7 @@ from typing import Dict, Iterable, List
 _CLASSICAL_GROUP_RULES = ("ecc-p256-standalone", "ecc-25519-standalone")
 _TLS13_MARKERS = ("TLSv1.3", "TLSv1_3", "tls1.3", "VersionTLS13")
 _JWT_GUARDS = ("jwt_es384_hs384_guard.py", "jwt_es384_hs384_guard.mjs")
+_SSH_KEY_ALG_DIRECTIVES = ("HostKeyAlgorithms", "PubkeyAcceptedAlgorithms")
 
 
 def intended_fallback(scanned_dir: Path, finding: Dict) -> bool:
@@ -35,6 +38,10 @@ def intended_fallback(scanned_dir: Path, finding: Dict) -> bool:
         if finding["rule_id"] == "tls-legacy-protocol":
             return any(m in "\n".join(lines) for m in _TLS13_MARKERS)
         return False
+    if path.parent.name == "b4_ssh_jwt_supplychain" and finding["rule_id"] == "ecc-25519-standalone":
+        stripped = line.strip()
+        if stripped.startswith(_SSH_KEY_ALG_DIRECTIVES) and "ecdsa-sha2-nistp384" in stripped:
+            return True
     if path.name in _JWT_GUARDS:
         return line.lstrip().startswith(("LEGACY_ASYMMETRIC_ALGS", "export const LEGACY_ASYMMETRIC_ALGS"))
     return False
