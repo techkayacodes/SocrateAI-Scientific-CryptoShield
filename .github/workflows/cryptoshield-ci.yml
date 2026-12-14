@@ -11,6 +11,25 @@ permissions:
   security-events: write
 
 jobs:
+  # Cheap forward-compatibility gate: invalid escape sequences are SyntaxWarnings on 3.12+ and will
+  # become SyntaxErrors; the main job below runs the full suite on 3.11 only.
+  py-compat:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Byte-compile every module with SyntaxWarning as an error, then import the package
+        run: |
+          python -W error::SyntaxWarning -m compileall -q -f src scripts examples
+          python -m pip install -q -e .
+          python -W error::SyntaxWarning -c "import socrate_crypto, socrate_crypto.cli"
+
   cryptoshield-verify:
     runs-on: ubuntu-latest
     steps:

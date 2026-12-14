@@ -1,4 +1,4 @@
-"""Plan B Wave B6 — CBOM Governance Gate & Zero-PII SIEM Exporter (CEF / OCSF v1.1 / Prometheus).
+r"""Plan B Wave B6 — CBOM Governance Gate & Zero-PII SIEM Exporter (CEF / OCSF v1.1 / Prometheus).
 
 Provides enterprise and SME operations teams with:
   1. Fail-closed CycloneDX 1.6 CBOM Governance Gate (`evaluate_cbom_governance_gate` / `evaluate_cbom_governance_file`)

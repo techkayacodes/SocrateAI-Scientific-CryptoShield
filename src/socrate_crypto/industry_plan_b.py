@@ -4645,7 +4645,7 @@ spec:
               entries:
                 - keyless:
                     issuer: "https://token.actions.githubusercontent.com"
-                    subjectRegExp: '^https://github\.com/your-org/.*'
+                    subjectRegExp: '^https://github\\.com/your-org/.*'
                     rekor:
                       url: "https://rekor.sigstore.dev"
                     ctlog:
