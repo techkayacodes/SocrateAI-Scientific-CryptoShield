@@ -88,6 +88,7 @@ from .standard_matcher import (
     propose_standard_migration_matrix,
     standard_matrix_to_markdown,
 )
+from ._data import DEFAULT_THREAT_FEED, resolve_data_file
 from .threat_feed import (
     MAX_FEED_BYTES,
     apply_threat_feed_update,
@@ -402,7 +403,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         "threat-feed",
         help="Updatable Threat-Intel Feed (v1.6.0): Verify (pinned ECDSA-P384 / HMAC), apply, fetch (HTTPS SSRF-hardened), or export CryptoShield threat feeds.",
     )
-    p_feed.add_argument("--feed", type=Path, default=Path("feeds/cryptoshield_threat_feed_v1.json"), help="Active threat-feed JSON path.")
+    p_feed.add_argument(
+        "--feed",
+        type=Path,
+        default=None,
+        help=(
+            "Active threat-feed JSON path (default: feeds/cryptoshield_threat_feed_v1.json in the working directory; "
+            "for reads, the copy shipped with the package when that file is absent)."
+        ),
+    )
     p_feed.add_argument("--verify", action="store_true", help="Verify schema, SHA-256 digest, asymmetric signature & epistemic tags of --feed.")
     p_feed.add_argument("--require-signed", action="store_true", help="Fail closed unless feed carries a valid pinned ECDSA-P384 signature or valid HMAC-SHA384.")
     p_feed.add_argument("--apply", type=Path, help="Verify and atomically apply a local threat-feed JSON update onto --feed.")
@@ -758,6 +767,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "threat-feed":
+        # Writes (--apply / --fetch-url) keep the working-directory default and never target the bundled copy;
+        # reads (--verify) fall back to the feed shipped in the package when run outside a checkout (E-4).
+        feed_for_write = args.feed if args.feed is not None else Path(DEFAULT_THREAT_FEED)
+        feed_for_read = args.feed if args.feed is not None else resolve_data_file(DEFAULT_THREAT_FEED)
         hmac_buf: Optional[ZeroizingSecretBuf] = None
         if args.feed_hmac_env:
             disable_core_dumps()
@@ -783,7 +796,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 incoming = strict_json_loads(raw_bytes.decode("utf-8"))
                 receipt = apply_threat_feed_update(
                     incoming,
-                    args.feed,
+                    feed_for_write,
                     hmac_key=hmac_buf,
                     require_signed=bool(args.require_signed),
                 )
@@ -792,15 +805,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.fetch_url is not None:
                 receipt = fetch_and_apply_remote_feed(
                     args.fetch_url,
-                    args.feed,
+                    feed_for_write,
                     hmac_key=hmac_buf,
                     require_signed=True,
                 )
                 print(json.dumps(receipt, indent=2))
                 return 0
-            # M1: Always pass args.feed explicitly so missing files fail closed (exit 2)
+            # M1: Always pass the feed path explicitly so missing files fail closed (exit 2)
             _doc, summary = load_threat_feed(
-                args.feed,
+                feed_for_read,
                 hmac_key=hmac_buf,
                 require_signed=bool(args.require_signed),
             )

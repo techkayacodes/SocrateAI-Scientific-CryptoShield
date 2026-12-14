@@ -1,0 +1,6 @@
+# Data shipped in the wheel by setup.py (BuildPyWithData); listed here so sdists carry it too.
+graft feeds
+graft models
+graft patches
+prune patches/wave3/runux_kernel/target
+global-exclude __pycache__ *.pyc .DS_Store

@@ -36,6 +36,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from ._data import DEFAULT_THREAT_FEED, resolve_data_file
 from .threat_feed import (
     MAX_FEED_BYTES,
     load_threat_feed,
@@ -553,7 +554,7 @@ def run_environment_doctor(
         )
 
     # 7. Pinned ECDSA-P384 Signed Threat-Intel Feed verification
-    effective_feed = Path(feed_path) if feed_path is not None else (root_dir / "feeds" / "cryptoshield_threat_feed_v1.json")
+    effective_feed = Path(feed_path) if feed_path is not None else resolve_data_file(DEFAULT_THREAT_FEED, base_dir=root_dir)
     reject_symlink_components(effective_feed)
     if effective_feed.is_file():
         try:
@@ -610,7 +611,7 @@ def run_environment_doctor(
         )
 
     # 8. Plan B Patch Kit & User REX Backlog integrity
-    manifest_p = root_dir / "patches" / "industry_plan_b" / "manifest.json"
+    manifest_p = resolve_data_file("patches/industry_plan_b/manifest.json", base_dir=root_dir)
     effective_backlog = Path(backlog_path) if backlog_path is not None else (root_dir / DEFAULT_REX_BACKLOG_PATH)
     reject_symlink_components(manifest_p)
     reject_symlink_components(effective_backlog)
