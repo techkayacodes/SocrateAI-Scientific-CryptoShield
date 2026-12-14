@@ -1555,6 +1555,112 @@ def run_local_benchmarks(iterations: int = 200) -> Dict[str, Any]:
         **_summarize_ms(b44_times_ms),
     }
 
+    # 3X. Plan B Round 4 Wave B5.4 (Cloud KMS HSM, Bitcoin Miniscript, Web3Signer & EIP-712/Permit2)
+    from socrate_crypto.secp256k1_custody import (
+        audit_eip712_payload,
+        audit_miniscript_vault_descriptor,
+        descsum_create,
+    )
+    b54_times_ms: List[float] = []
+    last_b54_summary: Dict[str, Any] = {}
+    _b54_drainer = {
+        "types": {
+            "EIP712Domain": [{"name": "name", "type": "string"}],
+            "PermitSingle": [
+                {"name": "details", "type": "PermitDetails"},
+                {"name": "spender", "type": "address"},
+                {"name": "sigDeadline", "type": "uint256"},
+            ],
+            "PermitDetails": [
+                {"name": "token", "type": "address"},
+                {"name": "amount", "type": "uint160"},
+                {"name": "expiration", "type": "uint48"},
+            ],
+        },
+        "primaryType": "PermitSingle",
+        "domain": {"name": "Permit2", "chainId": 1, "verifyingContract": "0x0000000000000000000000000000000000000000"},
+        "message": {
+            "details": {
+                "token": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                "amount": "0xffffffffffffffffffffffffffffffffffffffff",
+                "expiration": 281474976710655,
+            },
+            "spender": "0xdead00000000000000000000000000000000beef",
+            "sigDeadline": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        },
+    }
+    _b54_xpub_a = "xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz"
+    _b54_xpub_b = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8"
+    _b54_xpub_c = "xpub68Gmy5EdvgibQVfPdqkBBCHxA5htiqg55crXYuXoQRKfDBFA1WEjWgP6LHhwBZeNK1VTsfTFUHCdrfp1bgwQ9xv5ski8PX9rL2dZXvgGDnw"
+    _b54_ms_body = f"wsh(or_d(multi(2,[aabbccdd/48'/0'/0'/2']{_b54_xpub_a}/0/*,[11223344/48'/0'/0'/2']{_b54_xpub_b}/0/*),and_v(v:pk([55667788/48'/0'/0'/2']{_b54_xpub_c}/0/*),older(4320))))"
+    _b54_ms_desc = f"{_b54_ms_body}#{descsum_create(_b54_ms_body)}"
+    with tempfile.TemporaryDirectory() as td_b54:
+        root_b54 = Path(td_b54)
+        (root_b54 / "kms_bad.tf").write_text(
+            'resource "aws_kms_key" "bad" {\n'
+            '  customer_master_key_spec = "ECC_NIST_P256"\n'
+            "  deletion_window_in_days  = 7\n"
+            "  policy = jsonencode({ Statement = [{ Effect = \"Allow\", Principal = \"*\", Action = \"kms:*\", Resource = \"*\" }] })\n"
+            "}\n"
+            'resource "azurerm_key_vault_key" "bad_az" {\n'
+            '  key_type = "EC"\n'
+            '  curve = "P-256"\n'
+            "  exportable = true\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (root_b54 / "miniscript_bad.yaml").write_text(
+            "apiVersion: custody.socrateai.org/v1\n"
+            "kind: BitcoinMiniscriptVaultPolicy\n"
+            "spec:\n"
+            '  descriptor_wrapper: "tr"\n'
+            "  forbid_taproot_keypath: false\n"
+            "  min_active_quorum: 1\n"
+            "  min_recovery_timelock_blocks: 144\n",
+            encoding="utf-8",
+        )
+        (root_b54 / "web3signer_bad.yaml").write_text(
+            'http-host-allowlist: ["*"]\n'
+            "tls-allow-any-client: true\n"
+            "slashing-protection-enabled: false\n"
+            "allow-raw-blind-signing: true\n",
+            encoding="utf-8",
+        )
+        (root_b54 / "eip712_bad.json").write_text(
+            '{\n'
+            '  "schema": "socrateai.eip712_permit2_signing_policy/v1",\n'
+            '  "require_domain_chain_id": false,\n'
+            '  "require_non_zero_verifying_contract": false,\n'
+            '  "forbid_unlimited_approvals": false,\n'
+            '  "forbid_blind_eth_sign": false,\n'
+            '  "forbid_set_approval_for_all": false,\n'
+            '  "forbid_delegatecall_typed_data": false,\n'
+            '  "max_permit_deadline_seconds": 9999999,\n'
+            '  "max_permit2_expiration_seconds": 9999999,\n'
+            '  "require_spender_allowlist": false,\n'
+            '  "allowed_spenders": []\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        for _ in range(15):
+            t0 = time.perf_counter_ns()
+            e712_rep = audit_eip712_payload(_b54_drainer, now_unix=1_797_200_000)
+            ms_rep = audit_miniscript_vault_descriptor(_b54_ms_desc)
+            b54_plan = generate_industry_remediation_plan(root_b54)
+            b54_times_ms.append((time.perf_counter_ns() - t0) / 1_000_000.0)
+            last_b54_summary = {
+                "eip712_verdict": e712_rep["verdict"],
+                "eip712_findings": e712_rep["finding_count"],
+                "miniscript_verdict": ms_rep["verdict"],
+                "total_findings": b54_plan["total_findings"],
+                "dry_run_patch_diffs_count": b54_plan["dry_run_patch_diffs_count"],
+                "matched_standards": [m["canonical_name"] for m in b54_plan["standard_algorithm_matches"]],
+            }
+    results["plan_b_wave_b5_4_kms_miniscript_web3signer_eip712"] = {
+        **last_b54_summary,
+        **_summarize_ms(b54_times_ms),
+    }
+
     # 4. Rust `#![no_std]` `runux-crypto-fw` cargo test timing & exact count
     cargo_toml = ROOT / "patches" / "wave3" / "runux_kernel" / "Cargo.toml"
     cargo_bin = shutil.which("cargo") or (
@@ -2116,6 +2222,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     b44_res = lb.get("plan_b_wave_b4_4_oidc_keycloak_dex_argocd_flux")
     if not isinstance(b44_res, dict) or int(b44_res.get("total_findings", 0)) < 15 or int(b44_res.get("dry_run_patch_diffs_count", 0)) < 4:
         print("ERROR: Wave B4.4 Keycloak/Dex/ArgoCD/Flux local benchmark gate failed!", file=sys.stderr)
+        return 1
+    b54_res = lb.get("plan_b_wave_b5_4_kms_miniscript_web3signer_eip712")
+    if (
+        not isinstance(b54_res, dict)
+        or b54_res.get("eip712_verdict") != "REJECT_CRITICAL_SIGNING_RISK"
+        or int(b54_res.get("eip712_findings", 0)) < 5
+        or b54_res.get("miniscript_verdict") != "PASS_MINISCRIPT_VAULT_POLICY"
+        or int(b54_res.get("total_findings", 0)) < 25
+        or int(b54_res.get("dry_run_patch_diffs_count", 0)) < 4
+    ):
+        print("ERROR: Wave B5.4 KMS/Miniscript/Web3Signer/EIP-712 local benchmark gate failed!", file=sys.stderr)
         return 1
     rust_res = lb.get("rust_runux_crypto_fw_tests")
     if rust_res is not None and rust_res.get("passed") is False:

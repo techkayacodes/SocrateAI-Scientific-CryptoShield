@@ -70,7 +70,11 @@ from .quantum_models import (
 )
 from .risk_engine import rank_all_curves, to_markdown_table
 from .runux_policy import generate_wave3_patch_kit
-from .secp256k1_custody import audit_btc_output_descriptors_file, audit_secp256k1_custody_file
+from .secp256k1_custody import (
+    audit_btc_output_descriptors_file,
+    audit_eip712_file,
+    audit_secp256k1_custody_file,
+)
 from .secure_mem import ZeroizingSecretBuf, disable_core_dumps
 from .shield_gui import create_shield_http_server
 from .siem_governance import (
@@ -314,6 +318,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Wave B5.2: Audit offline Bitcoin BIP-380 output descriptors (JSON or text) for checksum, xprv leak, and PQ custody risk.",
     )
     p_desc.add_argument("--file", type=Path, required=True, help="Path to BIP-380 output descriptor file (JSON or text).")
+
+    p_e712 = sub.add_parser(
+        "audit-eip712",
+        help="Wave B5.4: Audit offline EIP-712 / Permit2 / Safe typed-data JSON payload before hardware-wallet signing.",
+    )
+    p_e712.add_argument("--file", type=Path, required=True, help="Path to EIP-712 typed-data JSON file.")
+    p_e712.add_argument("--max-deadline-seconds", type=int, default=86400, help="Maximum allowed future deadline window in seconds (default 86400).")
+    p_e712.add_argument("--allowed-spenders", default=None, help="Optional comma-separated allowlist of checksummed 20-byte spender addresses.")
 
     p_w2 = sub.add_parser(
         "wave2-patch-kit",
@@ -667,6 +679,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         except (ValueError, OSError, UnicodeDecodeError, RecursionError, json.JSONDecodeError) as exc:
             print(json.dumps({"descriptor_audit": "SocrateAI-BIP380", "error": str(exc)}, indent=2), file=sys.stderr)
+            return 2
+
+    if args.command == "audit-eip712":
+        try:
+            sp_list = None
+            if args.allowed_spenders is not None:
+                sp_list = [s.strip() for s in args.allowed_spenders.split(",") if s.strip()]
+                if not sp_list:
+                    raise ValueError("--allowed-spenders must specify at least one valid 20-byte address")
+            res = audit_eip712_file(
+                args.file,
+                max_deadline_seconds=args.max_deadline_seconds,
+                allowed_spenders=sp_list,
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res["verdict"] == "PASS_EIP712_POLICY" else 1
+        except (ValueError, OSError, UnicodeDecodeError, RecursionError, json.JSONDecodeError) as exc:
+            print(json.dumps({"eip712_audit": "SocrateAI-EIP712", "error": str(exc)}, indent=2), file=sys.stderr)
             return 2
 
     if args.command == "wave2-patch-kit":

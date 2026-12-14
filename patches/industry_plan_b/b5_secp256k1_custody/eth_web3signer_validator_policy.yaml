@@ -1,0 +1,21 @@
+# Plan B [P1.4 / Wave B5.4] — Hardened Ethereum Web3Signer Institutional Validator & Remote Signer Policy
+# Epistemic basis:
+#   - OFFICIAL_POLICY: NSA PP-26-4956 Action 2 (mTLS, zero unauthenticated remote signing), EIP-3076 slashing protection.
+#   - PEER_REVIEWED: arXiv:2603.28846 (zero plaintext local keystores; external HSM/Vault/KMS backed signing).
+http-listen-host: "127.0.0.1"
+http-listen-port: 9000
+http-host-allowlist:
+  - "signer.internal.example"
+http-cors-origins:
+  - "https://validator.internal.example"
+tls-keystore-file: "/etc/web3signer/tls/p384_keystore.p12"
+tls-keystore-password-file: "/run/secrets/web3signer_tls_pw"
+tls-known-clients-file: "/etc/web3signer/tls/known_clients.txt"
+tls-allow-any-client: false
+slashing-protection-enabled: true
+slashing-protection-db-url: "jdbc:postgresql://pg-slashing.internal.example:5432/web3signer?sslmode=verify-full"
+slashing-protection-pruning-enabled: true
+key-manager-backend: "hashicorp-vault-hsm"
+allow-raw-blind-signing: false
+metrics-enabled: true
+metrics-host: "127.0.0.1"
