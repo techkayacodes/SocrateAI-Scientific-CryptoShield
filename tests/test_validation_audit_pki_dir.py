@@ -117,6 +117,16 @@ class TestAuditPkiDirCertificates(unittest.TestCase):
         for audit in self.p384["certificate_audits"]:
             self.assertNotIn("chrome164-p256-ca-distrust", _rules(audit), audit["file"])
 
+    def test_malformed_certificate_is_reported_without_aborting_the_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td).resolve()
+            (target / "broken.pem").write_text(
+                "-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAKHHIG1kZWFkYmVlZjANBgkqhkiG9w0BAQsFADAR\n-----END CERTIFICATE-----\n")
+            shutil.copy(self.p256_dir / "fullchain.pem", target / "fullchain.pem")
+            audits = self._by_file(_audit_dir(target))
+            self.assertIn("error", audits["broken.pem"])
+            self.assertIn("chrome164-p256-ca-distrust", _rules(audits["fullchain.pem"]))
+
     def test_config_audit_is_still_present(self) -> None:
         self.assertIn("config_audit", self.p256)
 
