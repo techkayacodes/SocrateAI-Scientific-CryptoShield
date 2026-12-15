@@ -131,5 +131,64 @@ class TestAuditPkiDirCertificates(unittest.TestCase):
         self.assertIn("config_audit", self.p256)
 
 
+
+@unittest.skipUnless(shutil.which("openssl"), "system openssl required")
+class TestAuditPkiDirKeystores(unittest.TestCase):
+    """Java truststores/keystores: certificates are read with $CRYPTOSHIELD_KEYSTORE_PASSWORD, the JDK default
+    `changeit` or an empty password; private keys never reach the output; unknown passwords stay opaque."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._td = tempfile.TemporaryDirectory()
+        base = Path(cls._td.name).resolve()
+        keys = base / "keys"
+        keys.mkdir()
+        cls.estate = base / "stores"
+        cls.estate.mkdir()
+        cert, key = keys / "rsa1024.pem", keys / "rsa1024.key"
+        _run("openssl", "req", "-x509", "-newkey", "rsa:1024", "-nodes", "-keyout", str(key), "-out", str(cert),
+             "-days", "30", "-subj", "/CN=legacy.lab")
+        for name, pw in (("truststore.p12", "changeit"), ("empty.p12", ""), ("custom.p12", "S3cret-store")):
+            _run("openssl", "pkcs12", "-export", "-nokeys", "-in", str(cert), "-out", str(cls.estate / name), "-passout", f"pass:{pw}")
+        _run("openssl", "pkcs12", "-export", "-in", str(cert), "-inkey", str(key), "-out", str(cls.estate / "server.pfx"),
+             "-passout", "pass:changeit")
+        cls.has_keytool = shutil.which("keytool") is not None
+        if cls.has_keytool:
+            _run("keytool", "-importcert", "-noprompt", "-alias", "legacy", "-file", str(cert), "-keystore",
+                 str(cls.estate / "cacerts.jks"), "-storetype", "JKS", "-storepass", "changeit")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._td.cleanup()
+
+    def _audit(self, password: str = "") -> dict:
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+        env.pop("CRYPTOSHIELD_KEYSTORE_PASSWORD", None)
+        if password:
+            env["CRYPTOSHIELD_KEYSTORE_PASSWORD"] = password
+        out = subprocess.run([sys.executable, "-m", "socrate_crypto.cli", "audit-pki", "--dir", str(self.estate), "--json"],
+                             check=True, capture_output=True, text=True, env=env).stdout
+        return json.loads(out)
+
+    def test_default_password_stores_are_inventoried(self) -> None:
+        audits = {a["file"]: a for a in self._audit()["certificate_audits"]}
+        for name in ("truststore.p12#keystore", "empty.p12#keystore", "server.pfx#keystore"):
+            with self.subTest(store=name):
+                self.assertIn("pp26-4956-rsa-below-3072", _rules(audits[name]))
+        if self.has_keytool:
+            self.assertIn("pp26-4956-rsa-below-3072", _rules(audits["cacerts.jks#keystore"]))
+
+    def test_custom_password_needs_the_environment_variable(self) -> None:
+        self.assertNotIn("custom.p12#keystore", {a["file"] for a in self._audit()["certificate_audits"]})
+        audits = {a["file"]: a for a in self._audit("S3cret-store")["certificate_audits"]}
+        self.assertIn("pp26-4956-rsa-below-3072", _rules(audits["custom.p12#keystore"]))
+
+    def test_private_keys_and_passwords_never_reach_the_output(self) -> None:
+        raw = json.dumps(self._audit("S3cret-store"))
+        self.assertNotIn("PRIVATE KEY", raw)
+        self.assertNotIn("S3cret-store", raw)
+        self.assertNotIn("changeit", raw)
+
+
 if __name__ == "__main__":
     unittest.main()
