@@ -68,13 +68,15 @@ def _safe_artifact_filename(rel_posix: str, suffix: str = "") -> str:
 
 
 def _audit_dir_certificates(target_dir: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Audit every PEM/DER certificate file under `target_dir` (same rules as `audit-pki --dir`)."""
+    """Audit every PEM/DER/K8s-embedded certificate under `target_dir` (same rules as `audit-pki --dir`)."""
+    import subprocess
+
     cert_audits: List[Dict[str, Any]] = []
     flat_findings: List[Dict[str, Any]] = []
     for rel_path, pem_text in _iter_certificate_sources(target_dir):
         try:
             res = audit_pem_chain(pem_text)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, UnicodeDecodeError, subprocess.SubprocessError) as exc:
             cert_audits.append({"file": rel_path, "error": sanitize_doctor_text(str(exc))})
             continue
         res["chain_file"] = rel_path

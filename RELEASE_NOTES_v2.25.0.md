@@ -105,11 +105,32 @@ Planned in this release series:
   Permit2 Guardrail Policy (`eip712_permit2_signing_policy.json`), plus zero-dependency offline auditors
   (`audit-eip712`, `audit_miniscript_vault_descriptor`) and Rule 26 dry-run diffs.
 - **One-Command `socrate-crypto quick-protect` (OSS & Enterprise):** runs preflight (`doctor`), full
-  config + secret + X.509 certificate (`--dir`) + JDK `java.security` + custody audit, CycloneDX 1.6 CBOM
+  config + secret + X.509 certificate (`--dir`, including K8s/OpenShift base64-embedded certs, resilient
+  against malformed PEMs) + JDK `java.security` + custody audit, CycloneDX 1.6 CBOM
   with HNDL mapping, non-lockout dry-run diffs, signed threat-feed verification, and exports a self-contained
   protection bundle (`quick_protect_report.json`, `quick_protect_summary.md`, `cbom.cdx.json`,
   `dry_run_patches/`, and version-matched `recommended_templates/`) — works straight after
   `pip install socrate-crypto` outside any checkout via the E-4 wheel bundle.
+
+## Change set F — Enterprise-Estate Coverage & Embedded K8s/OpenShift Certificates (`#7` + follow-ups)
+
+- **10 enterprise-estate scanner rules (`enterprise_estate_rules.py`):** JVM/.NET trust-all `TrustManager` /
+  `HostnameVerifier`, `curl -k` / `wget --no-check-certificate` / Helm `insecureSkipVerify`, OpenShift Route
+  `Allow`, Kafka `SASL_PLAINTEXT`, cleartext `ldap://`, DB `sslmode=disable`, Vault `tls_disable`, Docker
+  `insecure-registries`, weak asymmetric keygen (`< 2048` RSA/DSA), SAML/WS-Security `xmldsig#rsa-sha1`,
+  ASP.NET `machineKey`, payment HSM TDEA / TR-31 version A, cloud KMS RSA-2048/P-256 inventory, SSH
+  `authorized_keys` DSA/RSA modulus decoding, **IBM MQ `SSLCAUTH(OPTIONAL)` & non-PFS `TLS_RSA_*` / legacy
+  CipherSpecs**, and **Enterprise API Gateway (Apigee XML, Azure APIM XML/Terraform, Kong YAML) JWT & mTLS
+  guardrails**.
+- **Embedded Kubernetes/OpenShift certificates (`cbom.py`, `cli.py`, `quick_protect.py`):** decodes base64
+  PEM/DER certificates inside `kubernetes.io/tls` Secrets, webhook `caBundle`, ConfigMap `binaryData`, and
+  Helm values; malformed certificates are recorded as per-file errors without aborting the directory audit.
+
+## Change set G — Cat-Qubit Threat-Feed Design Watch (`#8`)
+
+- Adds epistemic design assessment (`research/wave1/docs/design_2026_12_14_alice_bob_cat_qubits.md`) and
+  unsigned candidate draft (`feeds/proposals/2026-12-14_alice_bob_cat_qubits_feed_v1_draft.json`,
+  `CS-AI-2026-013`, `HYPOTHETICAL_STRESS_TEST`) without modifying the sealed ECDSA-P384 production feed.
 
 ## Verification
 

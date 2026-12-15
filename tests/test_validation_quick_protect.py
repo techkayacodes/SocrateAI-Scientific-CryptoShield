@@ -201,6 +201,42 @@ class TestQuickProtectOssAndEnterprise(unittest.TestCase):
             rc_err = cli_main(["quick-protect", "--dir", str(root / "does_not_exist"), "--skip-doctor", "--skip-feed"])
             self.assertEqual(rc_err, 2)
 
+    def test_malformed_pem_does_not_abort_quick_protect_and_k8s_secret_audited(self) -> None:
+        """One broken PEM must never abort quick-protect; K8s base64-embedded P-256 certs are audited."""
+        import base64
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            infra = root / "mixed_infra"
+            infra.mkdir()
+            (infra / "broken.pem").write_text(
+                "-----BEGIN CERTIFICATE-----\nNOT_VALID_ASN1_DATA\n-----END CERTIFICATE-----\n",
+                encoding="utf-8",
+            )
+            (infra / "mq.mqsc").write_text(
+                "DEFINE CHANNEL(APP.SVRCONN) CHLTYPE(SVRCONN) SSLCAUTH(OPTIONAL) SSLCIPH(TLS_RSA_WITH_AES_256_GCM_SHA384)\n",
+                encoding="utf-8",
+            )
+            ca_p = root / "tmp_ca.pem"
+            has_cert = _make_p256_ca_pem(ca_p)
+            if has_cert:
+                b64_cert = base64.b64encode(ca_p.read_bytes()).decode("ascii")
+                (infra / "tls_secret.yaml").write_text(
+                    "apiVersion: v1\nkind: Secret\ntype: kubernetes.io/tls\n"
+                    f"data:\n  tls.crt: {b64_cert}\n",
+                    encoding="utf-8",
+                )
+
+            rep = run_quick_protect(infra, profile="enterprise", skip_doctor=True, skip_feed=True)
+            self.assertEqual(rep["verdict"], "ACTION_REQUIRED")
+            self.assertEqual(rep["exit_code"], 1)
+            self.assertTrue(any(f["rule_id"] == "ibm-mq-tls-weak" for f in rep["config_findings"]), rep["config_findings"])
+            if has_cert:
+                self.assertTrue(
+                    any(f["rule_id"] == "chrome164-p256-ca-distrust" for f in rep["certificate_findings"]),
+                    rep["certificate_findings"],
+                )
+
     @unittest.skipUnless(importlib.util.find_spec("setuptools"), "setuptools needed to build wheel offline")
     def test_installed_wheel_runs_quick_protect_outside_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -75,6 +75,28 @@ WEAK = [
      "ssh-authorized-key-weak", "authorized-key-ssh-dss"),
     ("s2/authorized_keys", _ssh_rsa_line(1024), "ssh-authorized-key-weak", "authorized-key-rsa-1024"),
     ("s3/authorized_keys", _ssh_rsa_line(2048), "ssh-authorized-key-weak", "authorized-key-rsa-2048"),
+    # IBM MQ TLS / CipherSpecs
+    ("mq/chan_opt.mqsc", "DEFINE CHANNEL(APP.SVRCONN) CHLTYPE(SVRCONN) SSLCAUTH(OPTIONAL) SSLCIPH(ANY_TLS13_OR_HIGHER)\n",
+     "ibm-mq-tls-weak", "ibmmq-sslcauth-optional"),
+    ("mq/chan_rsa.mqsc", "ALTER CHANNEL(APP.SVRCONN) CHLTYPE(SVRCONN) SSLCAUTH(REQUIRED) SSLCIPH(TLS_RSA_WITH_AES_256_GCM_SHA384)\n",
+     "ibm-mq-tls-weak", "ibmmq-sslciph-non-pfs-rsa"),
+    ("mq/chan_cbc.mqsc", "DEFINE CHANNEL(APP.SVRCONN) CHLTYPE(SVRCONN) SSLCAUTH(REQUIRED) SSLCIPH(ECDHE_RSA_AES_256_CBC_SHA384)\n",
+     "ibm-mq-tls-weak", "ibmmq-sslciph-legacy"),
+    # Enterprise API Gateways: Apigee XML, Azure APIM XML/Terraform, Kong declarative YAML
+    ("gw/apigee_jwt.xml", "<VerifyJWT name='VJ-1'><Algorithm>RS256</Algorithm></VerifyJWT>\n",
+     "api-gateway-jwt-mtls-weak", "apigee-verifyjwt-rs256"),
+    ("gw/apigee_jwt_none.xml", "<VerifyJWT name='VJ-2'><Algorithm>none</Algorithm></VerifyJWT>\n",
+     "api-gateway-jwt-mtls-weak", "apigee-verifyjwt-none"),
+    ("gw/apigee_ssl.xml", "<TargetEndpoint><HTTPTargetConnection><SSLInfo><Enabled>true</Enabled><ClientAuthEnabled>false</ClientAuthEnabled><IgnoreValidationErrors>true</IgnoreValidationErrors><Protocols><Protocol>TLSv1.1</Protocol></Protocols></SSLInfo></HTTPTargetConnection></TargetEndpoint>\n",
+     "api-gateway-jwt-mtls-weak", "apigee-sslinfo-ignore-validation"),
+    ("gw/apim_policy.xml", '<policies><inbound><validate-jwt header-name="Authorization" require-signed-tokens="false" require-expiration-time="false" /></inbound></policies>\n',
+     "api-gateway-jwt-mtls-weak", "apim-jwt-unsigned-allowed"),
+    ("gw/apim_backend.tf", 'resource "azurerm_api_management_backend" "b" {\n  tls {\n    validate_certificate_chain = false\n    validate_certificate_name  = true\n  }\n}\n',
+     "api-gateway-jwt-mtls-weak", "apim-backend-validate_certificate_chain"),
+    ("gw/kong_mtls.yaml", "_format_version: '3.0'\nplugins:\n  - name: mtls-auth\n    config:\n      skip_consumer_lookup: true\n      anonymous: guest-user\n",
+     "api-gateway-jwt-mtls-weak", "kong-mtls-skip-consumer-lookup"),
+    ("gw/kong_jwt.yaml", "_format_version: '3.0'\nplugins:\n  - name: jwt\n    config:\n      claims_to_verify: []\n      maximum_expiration: 0\n",
+     "api-gateway-jwt-mtls-weak", "kong-jwt-unbounded-expiration"),
 ]
 
 # Existing rules extended for enterprise spellings: (path, content, rule id, token substring)
@@ -107,6 +129,11 @@ HARDENED = [
     ("i/kv.tf", 'resource "azurerm_key_vault_key" "k" {\n  key_type = "RSA-HSM"\n  key_size = 4096\n}\nresource "azurerm_key_vault_key" "e" {\n  key_type = "EC"\n  curve = "P-384"\n}\n'
      'resource "aws_kms_key" "s" {\n  customer_master_key_spec = "ECC_NIST_P384"\n}\n'),
     ("s/authorized_keys", _ssh_rsa_line(4096)),
+    ("mq/hardened.mqsc", "DEFINE CHANNEL(APP.SVRCONN) CHLTYPE(SVRCONN) SSLCAUTH(REQUIRED) SSLCIPH(ANY_TLS13_OR_HIGHER)\nALTER CHANNEL(CL.RCVR) CHLTYPE(RCVR) SSLCAUTH(REQUIRED) SSLCIPH(TLS_AES_256_GCM_SHA384)\n"),
+    ("gw/apigee_ok.xml", "<!-- <SSLInfo><IgnoreValidationErrors>true</IgnoreValidationErrors></SSLInfo> -->\n<VerifyJWT name='VJ-OK'><Algorithm>ES384</Algorithm></VerifyJWT>\n<SSLInfo><Enabled>true</Enabled><ClientAuthEnabled>true</ClientAuthEnabled><IgnoreValidationErrors>false</IgnoreValidationErrors><Protocols><Protocol>TLSv1.3</Protocol></Protocols></SSLInfo>\n"),
+    ("gw/apim_ok.xml", '<policies><inbound><validate-jwt header-name="Authorization" require-signed-tokens="true" require-expiration-time="true" /></inbound></policies>\n'),
+    ("gw/apim_ok.tf", 'resource "azurerm_api_management_backend" "ok" {\n  tls {\n    validate_certificate_chain = true\n    validate_certificate_name  = true\n  }\n}\n'),
+    ("gw/kong_ok.yaml", "_format_version: '3.0'\nplugins:\n  - name: mtls-auth\n    config:\n      skip_consumer_lookup: false\n  - name: jwt\n    config:\n      claims_to_verify:\n        - exp\n      maximum_expiration: 900\n"),
 ]
 
 

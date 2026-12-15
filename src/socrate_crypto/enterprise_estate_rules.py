@@ -23,6 +23,8 @@ ENTERPRISE_RULE_WORKSTREAMS = {
     "payments-legacy-key-management": ("B4", "P1", "Migrate payment HSM keys from TDEA to AES (ANSI X9.24-3 / PCI PIN 18-3) and TR-31 key blocks to version D (AES)"),
     "kms-quantum-vulnerable-key": ("B4", "P1", "Inventory cloud KMS/Key Vault keys: rotate RSA-2048/P-256 to RSA-3072+/P-384 now and adopt ML-DSA/ML-KEM key types as providers ship them"),
     "ssh-authorized-key-weak": ("B4", "P1", "Replace DSA and RSA < 3072 authorized keys with ECDSA P-384 (or ed25519 as transition) user keys or SSH certificates"),
+    "ibm-mq-tls-weak": ("B1", "P0", "Enforce IBM MQ mTLS `SSLCAUTH(REQUIRED)` and TLS 1.3 CipherSpec `ANY_TLS13_OR_HIGHER` / `TLS_AES_256_GCM_SHA384` (eliminate non-PFS `TLS_RSA_*` and CBC/SHA-1 suites)"),
+    "api-gateway-jwt-mtls-weak": ("B4", "P1", "Harden API Gateway (Apigee/Azure APIM/Kong) JWT verification (`ES384`/`PS384`, require signed+expiring tokens) and upstream/client mTLS verification"),
 }
 
 # ---------------------------------------------------------------- disabled verification
@@ -116,6 +118,33 @@ _TF_KV_CURVE_RE = re.compile(r'^\s*curve\s*=\s*"(P-256K?|P-384|P-521)"', re.IGNO
 # ---------------------------------------------------------------- SSH authorized keys
 _AUTH_KEY_RE = re.compile(r"(?:^|\s)(ssh-dss|ssh-rsa)\s+([A-Za-z0-9+/]{40,}={0,2})(?:\s|$)")
 
+# ---------------------------------------------------------------- IBM MQ TLS / CipherSpecs
+_IBMMQ_SSLCAUTH_OPT_RE = re.compile(r"\bSSLCAUTH\s*\(\s*OPTIONAL\s*\)", re.IGNORECASE)
+_IBMMQ_SSLCIPH_NON_PFS_RE = re.compile(r"\bSSLCIPH\s*\(\s*(TLS_RSA_WITH_[A-Z0-9_]+)\s*\)", re.IGNORECASE)
+_IBMMQ_SSLCIPH_LEGACY_RE = re.compile(
+    r"\bSSLCIPH\s*\(\s*([A-Z0-9_]*(?:_CBC_|_SHA\b|NULL_|RC4_|TRIPLE_DES_|DES_)[A-Z0-9_]*)\s*\)",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------- Enterprise API Gateways (Apigee, Azure APIM, Kong)
+_APIGEE_JWT_ALG_RE = re.compile(r"<\s*Algorithm\s*>\s*(none|HS256|RS256|ES256|PS256)\s*<\s*/\s*Algorithm\s*>", re.IGNORECASE)
+_APIGEE_SSL_IGNORE_ERR_RE = re.compile(r"<\s*IgnoreValidationErrors\s*>\s*true\s*<\s*/\s*IgnoreValidationErrors\s*>", re.IGNORECASE)
+_APIGEE_SSL_CLIENT_AUTH_OFF_RE = re.compile(r"<\s*ClientAuthEnabled\s*>\s*false\s*<\s*/\s*ClientAuthEnabled\s*>", re.IGNORECASE)
+_APIGEE_SSL_ENABLED_OFF_RE = re.compile(r"<\s*Enabled\s*>\s*false\s*<\s*/\s*Enabled\s*>", re.IGNORECASE)
+_APIGEE_SSL_LEGACY_PROTO_RE = re.compile(r"<\s*Protocol\s*>\s*(SSLv3|TLSv1(?:\.0)?|TLSv1\.1)\s*<\s*/\s*Protocol\s*>", re.IGNORECASE)
+_APIM_VALIDATE_JWT_START_RE = re.compile(r"<\s*(?:validate-jwt|validate-azure-ad-token)\b", re.IGNORECASE)
+_APIM_REQ_SIGNED_FALSE_RE = re.compile(r'\brequire-signed-tokens\s*=\s*["\']false["\']', re.IGNORECASE)
+_APIM_REQ_EXP_FALSE_RE = re.compile(r'\brequire-expiration-time\s*=\s*["\']false["\']', re.IGNORECASE)
+_APIM_TF_VALIDATE_FALSE_RE = re.compile(
+    r"^\s*(validate_certificate_chain|validate_certificate_name)\s*=\s*false\b",
+    re.IGNORECASE,
+)
+_KONG_PLUGIN_NAME_RE = re.compile(r"^\s*(?:-\s+)?name\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$", re.IGNORECASE)
+_KONG_SKIP_CONSUMER_RE = re.compile(r"^\s*skip_consumer_lookup\s*:\s*true\b", re.IGNORECASE)
+_KONG_ANON_FALLBACK_RE = re.compile(r"^\s*anonymous\s*:\s*['\"]?([A-Za-z0-9_.-]+)['\"]?\s*$", re.IGNORECASE)
+_KONG_CLAIMS_EMPTY_RE = re.compile(r"^\s*claims_to_verify\s*:\s*\[\s*\]\s*$", re.IGNORECASE)
+_KONG_MAX_EXP_ZERO_RE = re.compile(r"^\s*maximum_expiration\s*:\s*0\s*$", re.IGNORECASE)
+
 _CODE_EXTS = {".java", ".kt", ".kts", ".scala", ".groovy", ".cs", ".py", ".go", ".js", ".mjs", ".cjs", ".ts"}
 _SHELL_LIKE_EXTS = {".sh", ".bash", ".yml", ".yaml", ".groovy", ".txt", ".cfg", ".conf"}
 _SHELL_LIKE_NAMES = {"jenkinsfile", "dockerfile", "makefile", ".gitlab-ci.yml"}
@@ -170,8 +199,26 @@ def scan_enterprise_estate(
             matched_token=token,
         )
 
+    is_xml = ext_lower == ".xml"
+    is_yaml = ext_lower in {".yml", ".yaml"}
+    is_mqsc = ext_lower == ".mqsc"
+    joined_lower = "\n".join(a for _, a in active_lines).lower()
+    is_apigee_jwt = is_xml and ("<verifyjwt" in joined_lower or "<generatejwt" in joined_lower)
+    is_kong_yaml = is_yaml and (
+        "_format_version" in joined_lower
+        or (
+            "plugins:" in joined_lower
+            and any(k in joined_lower for k in ("mtls-auth", "claims_to_verify", "maximum_expiration", "skip_consumer_lookup"))
+        )
+    )
+
     tf_resource = ""
     kv_block: dict = {}
+    in_xml_comment = False
+    in_apigee_sslinfo = False
+    in_apim_jwt_tag = False
+    kong_plugin = ""
+    kong_plugin_ind = -1
 
     def flush_kv() -> None:
         if not kv_block:
@@ -194,6 +241,22 @@ def scan_enterprise_estate(
     for lineno, act in active_lines:
         if not act.strip():
             continue
+
+        # Strip XML comments (`<!-- ... -->`) on .xml files so commented-out gateway policies never fire
+        xml_act = act
+        if is_xml:
+            if in_xml_comment:
+                if "-->" in xml_act:
+                    xml_act = xml_act.split("-->", 1)[1]
+                    in_xml_comment = False
+                else:
+                    continue
+            xml_act = re.sub(r"<!--.*?-->", "", xml_act)
+            if "<!--" in xml_act:
+                xml_act = xml_act.split("<!--", 1)[0]
+                in_xml_comment = True
+            if not xml_act.strip():
+                continue
 
         # -- disabled TLS verification
         code = string_masked_lines[lineno - 1] if string_masked_lines is not None and lineno <= len(string_masked_lines) else act
@@ -248,6 +311,102 @@ def scan_enterprise_estate(
             emit("enterprise-cleartext-channel", "HIGH", "SLSA / CIS Docker Benchmark 2.4",
                  lineno, "Docker daemon trusts `insecure-registries`: images are pulled over HTTP or unverified TLS.", "docker-insecure-registry")
 
+        # -- IBM MQ TLS & CipherSpecs (.mqsc or explicit MQSC directives)
+        if is_mqsc or ("sslcauth(" in act.lower() or "sslciph(" in act.lower()):
+            if _IBMMQ_SSLCAUTH_OPT_RE.search(act):
+                emit("ibm-mq-tls-weak", "HIGH", "IBM MQ TLS Hardening / PCI DSS 4.0 Req 4.2.1",
+                     lineno, "IBM MQ channel sets `SSLCAUTH(OPTIONAL)` — client certificate mTLS authentication is not enforced.",
+                     "ibmmq-sslcauth-optional")
+            m_mq_rsa = _IBMMQ_SSLCIPH_NON_PFS_RE.search(act)
+            if m_mq_rsa:
+                emit("ibm-mq-tls-weak", "HIGH", "RFC 8446 / NSA PP-26-4956 / IBM MQ TLS 1.3",
+                     lineno, f"IBM MQ channel uses non-PFS static RSA CipherSpec `{m_mq_rsa.group(1)}` (no forward secrecy; migrate to `ANY_TLS13_OR_HIGHER`).",
+                     "ibmmq-sslciph-non-pfs-rsa")
+            else:
+                m_mq_leg = _IBMMQ_SSLCIPH_LEGACY_RE.search(act)
+                if m_mq_leg:
+                    emit("ibm-mq-tls-weak", "HIGH", "RFC 8446 / IBM MQ TLS 1.3",
+                         lineno, f"IBM MQ channel uses legacy CBC/SHA-1/NULL/RC4 CipherSpec `{m_mq_leg.group(1)}` (migrate to `ANY_TLS13_OR_HIGHER`).",
+                         "ibmmq-sslciph-legacy")
+
+        # -- Enterprise API Gateways: Apigee XML, Azure APIM XML/TF, Kong declarative YAML
+        if is_xml:
+            xml_l = xml_act.lower()
+            if is_apigee_jwt:
+                m_ajwt = _APIGEE_JWT_ALG_RE.search(xml_act)
+                if m_ajwt:
+                    alg = m_ajwt.group(1)
+                    sev_a = "CRITICAL" if alg.lower() == "none" else "HIGH"
+                    emit("api-gateway-jwt-mtls-weak", sev_a, "RFC 8725 / Apigee VerifyJWT Policy",
+                         lineno, f"Apigee JWT policy configures weak/legacy `<Algorithm>{alg}</Algorithm>` (migrate to ES384/PS384).",
+                         f"apigee-verifyjwt-{alg.lower()}")
+            if "<sslinfo" in xml_l:
+                in_apigee_sslinfo = True
+            if in_apigee_sslinfo:
+                if _APIGEE_SSL_IGNORE_ERR_RE.search(xml_act):
+                    emit("api-gateway-jwt-mtls-weak", "HIGH", "RFC 6125 / Apigee SSLInfo Hardening",
+                         lineno, "Apigee `<SSLInfo>` sets `<IgnoreValidationErrors>true</IgnoreValidationErrors>` (disables upstream TLS certificate validation).",
+                         "apigee-sslinfo-ignore-validation")
+                if _APIGEE_SSL_CLIENT_AUTH_OFF_RE.search(xml_act):
+                    emit("api-gateway-jwt-mtls-weak", "HIGH", "Apigee mTLS Hardening / NSA PP-26-4956",
+                         lineno, "Apigee `<SSLInfo>` sets `<ClientAuthEnabled>false</ClientAuthEnabled>` (mutual TLS disabled).",
+                         "apigee-sslinfo-mtls-disabled")
+                if _APIGEE_SSL_ENABLED_OFF_RE.search(xml_act):
+                    emit("api-gateway-jwt-mtls-weak", "HIGH", "Apigee TLS Hardening / PCI DSS 4.0",
+                         lineno, "Apigee `<SSLInfo>` sets `<Enabled>false</Enabled>` (upstream TLS disabled).",
+                         "apigee-sslinfo-tls-disabled")
+                m_ap_proto = _APIGEE_SSL_LEGACY_PROTO_RE.search(xml_act)
+                if m_ap_proto:
+                    emit("api-gateway-jwt-mtls-weak", "HIGH", "RFC 8996 / Apigee SSLInfo Hardening",
+                         lineno, f"Apigee `<SSLInfo>` allows deprecated protocol `<Protocol>{m_ap_proto.group(1)}</Protocol>`.",
+                         "apigee-sslinfo-legacy-protocol")
+                if "</sslinfo>" in xml_l:
+                    in_apigee_sslinfo = False
+
+            if _APIM_VALIDATE_JWT_START_RE.search(xml_act):
+                in_apim_jwt_tag = True
+            if in_apim_jwt_tag:
+                if _APIM_REQ_SIGNED_FALSE_RE.search(xml_act):
+                    emit("api-gateway-jwt-mtls-weak", "CRITICAL", "RFC 8725 / Azure APIM JWT Validation",
+                         lineno, "Azure APIM `<validate-jwt>` sets `require-signed-tokens=\"false\"` (accepts unsigned JWTs!).",
+                         "apim-jwt-unsigned-allowed")
+                if _APIM_REQ_EXP_FALSE_RE.search(xml_act):
+                    emit("api-gateway-jwt-mtls-weak", "HIGH", "RFC 8725 / Azure APIM JWT Validation",
+                         lineno, "Azure APIM `<validate-jwt>` sets `require-expiration-time=\"false\"` (accepts non-expiring JWTs).",
+                         "apim-jwt-no-expiration")
+                if ">" in xml_act:
+                    in_apim_jwt_tag = False
+
+        if is_kong_yaml:
+            ind_k = len(act) - len(act.lstrip(" "))
+            m_kp = _KONG_PLUGIN_NAME_RE.match(act)
+            if m_kp:
+                pname = m_kp.group(1).lower()
+                if pname in {"jwt", "mtls-auth"}:
+                    kong_plugin = pname
+                    kong_plugin_ind = ind_k
+                else:
+                    kong_plugin = ""
+                    kong_plugin_ind = -1
+            elif kong_plugin:
+                if ind_k < kong_plugin_ind or (ind_k == kong_plugin_ind and act.lstrip().startswith("- ")):
+                    kong_plugin = ""
+                    kong_plugin_ind = -1
+                else:
+                    if kong_plugin == "mtls-auth" and _KONG_SKIP_CONSUMER_RE.search(act):
+                        emit("api-gateway-jwt-mtls-weak", "HIGH", "Kong Gateway mTLS-Auth Hardening",
+                             lineno, "Kong `mtls-auth` plugin enables `skip_consumer_lookup: true` without explicit consumer binding.",
+                             "kong-mtls-skip-consumer-lookup")
+                    m_kanon = _KONG_ANON_FALLBACK_RE.match(act)
+                    if m_kanon and m_kanon.group(1).lower() not in {"null", "none", "~", "false"}:
+                        emit("api-gateway-jwt-mtls-weak", "HIGH", "Kong Gateway Auth Hardening",
+                             lineno, f"Kong `{kong_plugin}` plugin configures `anonymous: {m_kanon.group(1)}` fallback (unauthenticated bypass on auth failure).",
+                             "kong-auth-anonymous-fallback")
+                    if kong_plugin == "jwt" and (_KONG_CLAIMS_EMPTY_RE.match(act) or _KONG_MAX_EXP_ZERO_RE.match(act)):
+                        emit("api-gateway-jwt-mtls-weak", "HIGH", "RFC 8725 / Kong Gateway JWT Hardening",
+                             lineno, "Kong `jwt` plugin disables `exp` claim enforcement (`claims_to_verify: []` or `maximum_expiration: 0`).",
+                             "kong-jwt-unbounded-expiration")
+
         # -- weak key generation in code / scripts
         if is_code or is_shell_like:
             for rx, kind in _RSA_KEYGEN_SMALL_RES:
@@ -262,13 +421,13 @@ def scan_enterprise_estate(
 
         # -- XML signatures / machineKey
         if ext_lower in {".xml", ".config", ".wsdl", ".xsd", ".json", ".yml", ".yaml", ".properties"} or is_code:
-            m = _XMLDSIG_SHA1_RE.search(act)
+            m = _XMLDSIG_SHA1_RE.search(xml_act if is_xml else act)
             if m:
                 emit("xmldsig-sha1-signature", "HIGH", "NIST SP 800-131A Rev 2 (SHA-1 signatures disallowed) / RFC 9231",
                      lineno, f"XML signature uses a SHA-1/MD5 algorithm URI (`{m.group(0).rsplit('#', 1)[1]}`) — SAML assertions/metadata or WS-Security.",
                      f"xmldsig-{m.group(0).rsplit('#', 1)[1]}")
         if ext_lower in {".config", ".xml"}:
-            mk = _MACHINEKEY_RE.search(act)
+            mk = _MACHINEKEY_RE.search(xml_act if is_xml else act)
             if mk:
                 for wm in _MACHINEKEY_WEAK_ATTR_RE.finditer(mk.group(0)):
                     emit("dotnet-machinekey-weak", "HIGH", "NIST SP 800-131A Rev 2 / ASP.NET machineKey guidance",
@@ -288,7 +447,7 @@ def scan_enterprise_estate(
                      lineno, "TR-31 key block version A (key variant binding) is no longer accepted by PCI PIN; use version D (AES key derivation binding).",
                      "tr31-keyblock-version-a")
 
-        # -- cloud KMS inventory
+        # -- cloud KMS inventory & Azure APIM backend Terraform TLS verification
         if is_config or is_code:
             m = _KMS_SPEC_RE.search(act)
             if m:
@@ -312,6 +471,12 @@ def scan_enterprise_estate(
                 cm = _TF_KV_CURVE_RE.match(act)
                 if cm:
                     kv_block["curve"] = cm.group(1)
+            elif tf_resource == "azurerm_api_management_backend":
+                m_apim_tf = _APIM_TF_VALIDATE_FALSE_RE.match(act)
+                if m_apim_tf:
+                    emit("api-gateway-jwt-mtls-weak", "HIGH", "RFC 6125 / Azure APIM Backend TLS",
+                         lineno, f"Azure APIM backend disables `{m_apim_tf.group(1)} = false` (upstream certificate validation bypassed).",
+                         f"apim-backend-{m_apim_tf.group(1).lower()}")
 
         # -- SSH authorized keys
         if is_authorized_keys:
