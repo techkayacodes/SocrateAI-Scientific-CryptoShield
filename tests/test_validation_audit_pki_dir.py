@@ -7,6 +7,7 @@ Certificates are generated at run time with the system `openssl`; no private key
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -60,6 +61,18 @@ class TestAuditPkiDirCertificates(unittest.TestCase):
                  "-CAcreateserial", "-days", "10", "-sha384", "-out", str(leaf))
             (out_dir / "fullchain.pem").write_text(leaf.read_text() + ca_pem.read_text())
             _run("openssl", "x509", "-in", str(ca_pem), "-outform", "DER", "-out", str(out_dir / "issuing_ca.crt"))
+            # The same chain as a Kubernetes/OpenShift TLS Secret (base64 PEM), a webhook caBundle (base64 PEM)
+            # and a JSON ConfigMap holding the CA as base64 DER.
+            b64 = lambda data: base64.b64encode(data).decode("ascii")  # noqa: E731
+            (out_dir / "k8s").mkdir()
+            (out_dir / "k8s" / "tls-secret.yaml").write_text(
+                "apiVersion: v1\nkind: Secret\ntype: kubernetes.io/tls\nmetadata:\n  name: svc-tls\ndata:\n"
+                f"  tls.crt: {b64((out_dir / 'fullchain.pem').read_bytes())}\n")
+            (out_dir / "k8s" / "webhook.yaml").write_text(
+                "kind: ValidatingWebhookConfiguration\nwebhooks:\n- name: v.lab\n  clientConfig:\n"
+                f"    caBundle: {b64(ca_pem.read_bytes())}\n")
+            (out_dir / "k8s" / "ca-configmap.json").write_text(json.dumps(
+                {"kind": "ConfigMap", "binaryData": {"ca.crt": b64((out_dir / "issuing_ca.crt").read_bytes())}}))
         cls.p256 = _audit_dir(cls.p256_dir)
         cls.p384 = _audit_dir(cls.p384_dir)
 
@@ -85,12 +98,34 @@ class TestAuditPkiDirCertificates(unittest.TestCase):
              "--json"], check=True, capture_output=True, text=True, env=env).stdout)
         self.assertEqual(_rules(pem_mode["pem_audit"]), _rules(self._by_file(self.p256)["fullchain.pem"]))
 
+    def test_certificates_embedded_in_k8s_manifests_are_flagged(self) -> None:
+        audits = self._by_file(self.p256)
+        for prefix in ("k8s/tls-secret.yaml:7#tls.crt", "k8s/webhook.yaml:5#caBundle", "k8s/ca-configmap.json:1#ca.crt"):
+            with self.subTest(source=prefix):
+                self.assertIn(prefix, audits)
+                self.assertIn("chrome164-p256-ca-distrust", _rules(audits[prefix]))
+
+    def test_embedded_p384_chain_is_parsed_but_not_flagged(self) -> None:
+        audits = self._by_file(self.p384)
+        self.assertIn("k8s/tls-secret.yaml:7#tls.crt", audits)
+        self.assertNotIn("chrome164-p256-ca-distrust", _rules(audits["k8s/tls-secret.yaml:7#tls.crt"]))
+
     def test_finding_count_is_reported(self) -> None:
         self.assertGreaterEqual(self.p256["certificate_finding_count"], 2)
 
     def test_p384_chain_is_not_flagged_as_p256(self) -> None:
         for audit in self.p384["certificate_audits"]:
             self.assertNotIn("chrome164-p256-ca-distrust", _rules(audit), audit["file"])
+
+    def test_malformed_certificate_is_reported_without_aborting_the_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td).resolve()
+            (target / "broken.pem").write_text(
+                "-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAKHHIG1kZWFkYmVlZjANBgkqhkiG9w0BAQsFADAR\n-----END CERTIFICATE-----\n")
+            shutil.copy(self.p256_dir / "fullchain.pem", target / "fullchain.pem")
+            audits = self._by_file(_audit_dir(target))
+            self.assertIn("error", audits["broken.pem"])
+            self.assertIn("chrome164-p256-ca-distrust", _rules(audits["fullchain.pem"]))
 
     def test_config_audit_is_still_present(self) -> None:
         self.assertIn("config_audit", self.p256)
