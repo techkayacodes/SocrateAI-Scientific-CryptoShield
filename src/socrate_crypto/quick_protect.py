@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ._data import DEFAULT_THREAT_FEED, resolve_data_file
+from .baseline import build_baseline, load_baseline, split_new_and_known
 from .cbom import _iter_certificate_sources, build_cyclonedx_cbom
 from .doctor import run_environment_doctor, sanitize_doctor_text
 from .industry_plan_b import (
@@ -42,7 +43,7 @@ from .industry_plan_b import (
     STRONGSWAN_60_TEMPLATE,
     generate_industry_remediation_plan,
 )
-from .siem_governance import atomic_write_text
+from .siem_governance import MAX_EXPORT_FINDINGS, atomic_write_text, export_findings_to_sarif
 from .standard_matcher import match_cbom_to_plan_b
 from .threat_feed import load_threat_feed
 from .tls_pki_auditor import audit_config_directory, audit_pem_chain
@@ -229,8 +230,15 @@ def run_quick_protect(
     fail_on: Optional[str] = None,
     skip_doctor: bool = False,
     skip_feed: bool = False,
+    baseline: Optional[Path] = None,
+    write_baseline: Optional[Path] = None,
+    sarif_out: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Execute the end-to-end OSS / Enterprise Quick-Protect pipeline (strictly read-only on `target_dir`)."""
+    """Execute the end-to-end OSS / Enterprise Quick-Protect pipeline (strictly read-only on `target_dir`).
+
+    `baseline`: only findings absent from this baseline count toward `fail_on` (secret rules always count).
+    `write_baseline`: record today's findings as the baseline. `sarif_out`: SARIF 2.1.0 for code scanning
+    (new findings only when a baseline is given). The three files are written after every read of `target_dir`."""
     prof = str(profile).strip().lower()
     if prof not in ALLOWED_PROFILES:
         raise ValueError(f"Unsupported profile {profile!r}; expected one of {ALLOWED_PROFILES}")
@@ -325,12 +333,36 @@ def run_quick_protect(
         extra_bn = max(0, bn_findings_count - cfg_zk_count)
         sev_counts["HIGH"] += extra_bn
 
-    if feed_summary is not None and not feed_summary.get("verified"):
+    feed_unverified = feed_summary is not None and not feed_summary.get("verified")
+    if feed_unverified:
         sev_counts["CRITICAL"] += 1
+
+    all_findings: List[Dict[str, Any]] = list(cfg_audit.get("findings", [])) + list(cert_findings)
+    bn_extra = extra_bn if bn_findings_count > 0 else 0
+    gate_counts = sev_counts
+    baseline_summary: Optional[Dict[str, Any]] = None
+    new_findings = all_findings
+    if baseline is not None:
+        base_doc = load_baseline(baseline)
+        new_findings, known_findings = split_new_and_known(all_findings, base_doc)
+        gate_counts = {k: 0 for k in sev_counts}
+        for nf in new_findings:
+            sv = str(nf.get("severity", "HIGH")).upper()
+            gate_counts[sv if sv in gate_counts else "HIGH"] += 1
+        gate_counts["HIGH"] += max(0, bn_extra - int(base_doc.get("aggregates", {}).get("bn254_extra", 0)))
+        if feed_unverified:
+            gate_counts["CRITICAL"] += 1  # an unverified threat feed is never accepted by a baseline
+        baseline_summary = {
+            "file": Path(baseline).name,
+            "known_findings": len(known_findings),
+            "new_findings": len(new_findings),
+            "new_severity_counts": gate_counts,
+            "secret_rules_never_baselined": True,
+        }
 
     min_fail_rank = _FAIL_ON_MIN_RANK[eff_fail_on]
     blocking_count = sum(
-        cnt for sev, cnt in sev_counts.items() if _SEVERITY_ORDER.get(sev, 0) >= min_fail_rank
+        cnt for sev, cnt in gate_counts.items() if _SEVERITY_ORDER.get(sev, 0) >= min_fail_rank
     )
     verdict = "PASS" if blocking_count == 0 else "ACTION_REQUIRED"
     exit_code = 0 if verdict == "PASS" else 1
@@ -357,6 +389,7 @@ def run_quick_protect(
         "exit_code": exit_code,
         "blocking_findings_count": blocking_count,
         "severity_counts": sev_counts,
+        "baseline": baseline_summary,
         "files_scanned": int(cfg_audit.get("files_scanned", 0)),
         "config_finding_count": int(cfg_audit.get("finding_count", 0)),
         "suppressed_count": int(cfg_audit.get("suppressed_count", 0)),
@@ -376,6 +409,20 @@ def run_quick_protect(
         "dry_run_patch_diffs": plan.get("dry_run_patch_diffs", []),
         "exported_bundle": None,
     }
+
+    # 5a. Baseline and SARIF files (AFTER all target_dir reads, like the bundle below)
+    if write_baseline is not None:
+        atomic_write_text(Path(write_baseline), json.dumps(
+            build_baseline(all_findings, aggregates={"bn254_extra": bn_extra}), indent=2) + "\n")
+        body["baseline_written"] = {"file": Path(write_baseline).name,
+                                    "fingerprinted_findings": len(all_findings) - sum(
+                                        1 for f in all_findings if str(f.get("rule_id", "")).startswith("sec-"))}
+    if sarif_out is not None:
+        ranked = sorted(new_findings, key=lambda f: -_SEVERITY_ORDER.get(str(f.get("severity", "")).upper(), 0))
+        sarif_doc = export_findings_to_sarif(ranked[:MAX_EXPORT_FINDINGS])
+        atomic_write_text(Path(sarif_out), json.dumps(sarif_doc, indent=2) + "\n")
+        body["sarif_written"] = {"file": Path(sarif_out).name, "results": len(ranked[:MAX_EXPORT_FINDINGS]),
+                                 "truncated": len(ranked) > MAX_EXPORT_FINDINGS}
 
     # 5. Optional self-contained protection bundle export (AFTER all target_dir reads!)
     if out_dir is not None:
@@ -444,6 +491,11 @@ def render_quick_protect_markdown(report: Dict[str, Any]) -> str:
         f"- **Verdict:** `{report.get('verdict')}` (`fail_on={report.get('fail_on')}`, blocking findings: `{report.get('blocking_findings_count', 0)}`)",
         f"- **Target:** `{report.get('target_dir')}` (`{report.get('files_scanned', 0)}` files scanned, `{report.get('certificate_files_audited', 0)}` certificate files audited)",
         f"- **Findings:** `CRITICAL={sev.get('CRITICAL', 0)}` · `HIGH={sev.get('HIGH', 0)}` · `MEDIUM={sev.get('MEDIUM', 0)}` · `LOW={sev.get('LOW', 0)}` · `suppressed={report.get('suppressed_count', 0)}`",
+    ]
+    bl = report.get("baseline") or None
+    if bl:
+        lines.append(f"- **Baseline (`{bl.get('file')}`):** `{bl.get('new_findings', 0)}` new findings gate `fail_on`; `{bl.get('known_findings', 0)}` known findings accepted for now (secret/key-leak rules are never baselined)")
+    lines += [
         f"- **CBOM (CycloneDX {cbom.get('spec_version', '1.6')}):** `{cbom.get('components_count', 0)}` assets (`hndl_exposed_count={cbom.get('hndl_exposed_count', 0)}`)",
         f"- **Dry-Run Safe Patch Diffs:** `{report.get('dry_run_patch_diffs_count', 0)}` (read-only; review before applying)",
         f"- **strongSwan Selection (Option B):** `{swan.get('template', STRONGSWAN_59_TEMPLATE)}` (`{swan.get('version_tier', 'strongswan-5.9-lts')}`)",
