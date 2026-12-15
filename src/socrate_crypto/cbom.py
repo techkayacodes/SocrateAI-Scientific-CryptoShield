@@ -24,6 +24,8 @@ import hashlib
 import importlib.metadata
 import json
 import re
+import os
+import shutil
 import subprocess
 import tomllib
 import uuid
@@ -477,9 +479,55 @@ def _iter_certificate_sources(target_dir: Path) -> List[Tuple[str, str]]:
             if pem is not None:
                 out.append((rel.as_posix(), pem))
             continue
+        if path.suffix.lower() in _KEYSTORE_SUFFIXES:
+            stored = _keystore_certificates(path, raw)
+            if stored is not None:
+                out.append((f"{rel.as_posix()}#keystore", stored))
+            continue
         if path.suffix.lower() in _EMBEDDED_CERT_SUFFIXES:
             out.extend(_iter_embedded_certificates(rel.as_posix(), raw))
     return out
+
+
+# Java keystores/truststores (PKCS#12 and JKS). Certificates only are read (never private keys), with
+# $CRYPTOSHIELD_KEYSTORE_PASSWORD if set, then the JDK default `changeit`, then an empty password. The password
+# reaches openssl/keytool through an environment variable, never the command line. Stores that open with none
+# of these stay reported as opaque containers by the config scan.
+_KEYSTORE_SUFFIXES = frozenset({".p12", ".pfx", ".jks", ".keystore", ".truststore"})
+KEYSTORE_PASSWORD_ENV = "CRYPTOSHIELD_KEYSTORE_PASSWORD"
+_DEFAULT_STORE_PASSWORDS = ("changeit", "")
+_JKS_MAGIC = (b"\xfe\xed\xfe\xed", b"\xce\xce\xce\xce")  # JKS, JCEKS
+
+
+def _keystore_certificates(path: Path, raw: bytes) -> Optional[str]:
+    """PEM text of the certificates in a PKCS#12 or JKS store under `path`, or None if it cannot be opened."""
+    is_jks = raw[:4] in _JKS_MAGIC
+    if not is_jks and raw[:1] != b"\x30":
+        return None
+    keytool = shutil.which("keytool") if is_jks else None
+    if is_jks and keytool is None:
+        return None
+    supplied = os.environ.get(KEYSTORE_PASSWORD_ENV)
+    passwords = ([supplied] if supplied else []) + [p for p in _DEFAULT_STORE_PASSWORDS if p != supplied]
+    for password in passwords:
+        if is_jks:
+            if len(password) < 6:  # keytool rejects shorter store passwords
+                continue
+            commands = [[keytool, "-list", "-rfc", "-keystore", str(path), "-storepass:env", "CS_STORE_PW"]]
+        else:
+            base = ["openssl", "pkcs12", "-in", str(path), "-nokeys", "-passin", "env:CS_STORE_PW"]
+            # OpenSSL 3 needs -legacy for RC2/3DES-encrypted stores written by older JDKs and Windows.
+            commands = [base, base + ["-legacy"]]
+        for cmd in commands:
+            try:
+                res = subprocess.run(cmd, capture_output=True, timeout=30, stdin=subprocess.DEVNULL,
+                                     env=dict(os.environ, CS_STORE_PW=password))
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if res.returncode == 0 and b"CERTIFICATE-----" in res.stdout:
+                text = res.stdout.decode("utf-8", errors="ignore")
+                return text if _split_pem_blocks(text) else None
+    return None
 
 
 # Kubernetes/OpenShift `kubernetes.io/tls` Secrets, ConfigMaps, webhook/APIService `caBundle`, Helm values and

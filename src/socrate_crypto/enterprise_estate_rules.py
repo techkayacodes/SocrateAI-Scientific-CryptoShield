@@ -144,6 +144,8 @@ _KONG_SKIP_CONSUMER_RE = re.compile(r"^\s*skip_consumer_lookup\s*:\s*true\b", re
 _KONG_ANON_FALLBACK_RE = re.compile(r"^\s*anonymous\s*:\s*['\"]?([A-Za-z0-9_.-]+)['\"]?\s*$", re.IGNORECASE)
 _KONG_CLAIMS_EMPTY_RE = re.compile(r"^\s*claims_to_verify\s*:\s*\[\s*\]\s*$", re.IGNORECASE)
 _KONG_MAX_EXP_ZERO_RE = re.compile(r"^\s*maximum_expiration\s*:\s*0\s*$", re.IGNORECASE)
+# `exp` named in claims_to_verify, inline (`[exp, nbf]`) or as a block-list item (`- exp`).
+_KONG_CLAIMS_EXP_RE = re.compile(r"^\s*(?:claims_to_verify\s*:.*\bexp\b|-\s*['\"]?exp['\"]?\s*$)", re.IGNORECASE)
 
 _CODE_EXTS = {".java", ".kt", ".kts", ".scala", ".groovy", ".cs", ".py", ".go", ".js", ".mjs", ".cjs", ".ts"}
 _SHELL_LIKE_EXTS = {".sh", ".bash", ".yml", ".yaml", ".groovy", ".txt", ".cfg", ".conf"}
@@ -219,6 +221,20 @@ def scan_enterprise_estate(
     in_apim_jwt_tag = False
     kong_plugin = ""
     kong_plugin_ind = -1
+    kong_plugin_dash = False  # plugin opened by a `- name:` list item (its keys sit deeper than the dash)
+    kong_jwt = {"line": 0, "exp": False, "flagged": False}
+
+    def close_kong_plugin() -> None:
+        """Kong's jwt plugin verifies no registered claim by default: without `exp` in claims_to_verify,
+        expired tokens are accepted. Reported when the plugin block ends."""
+        nonlocal kong_plugin, kong_plugin_ind
+        if kong_plugin == "jwt" and kong_jwt["line"] and not kong_jwt["exp"] and not kong_jwt["flagged"]:
+            emit("api-gateway-jwt-mtls-weak", "HIGH", "RFC 8725 / Kong Gateway JWT Hardening",
+                 kong_jwt["line"], "Kong `jwt` plugin does not list `exp` in `claims_to_verify` (Kong's default): expired tokens are accepted.",
+                 "kong-jwt-exp-not-verified")
+        kong_plugin = ""
+        kong_plugin_ind = -1
+        kong_jwt.update(line=0, exp=False, flagged=False)
 
     def flush_kv() -> None:
         if not kv_block:
@@ -379,33 +395,35 @@ def scan_enterprise_estate(
 
         if is_kong_yaml:
             ind_k = len(act) - len(act.lstrip(" "))
+            if kong_plugin and (ind_k <= kong_plugin_ind if kong_plugin_dash else ind_k < kong_plugin_ind):
+                close_kong_plugin()
             m_kp = _KONG_PLUGIN_NAME_RE.match(act)
             if m_kp:
+                close_kong_plugin()
                 pname = m_kp.group(1).lower()
                 if pname in {"jwt", "mtls-auth"}:
                     kong_plugin = pname
                     kong_plugin_ind = ind_k
-                else:
-                    kong_plugin = ""
-                    kong_plugin_ind = -1
+                    kong_plugin_dash = act.lstrip().startswith("-")
+                    if pname == "jwt":
+                        kong_jwt["line"] = lineno
             elif kong_plugin:
-                if ind_k < kong_plugin_ind or (ind_k == kong_plugin_ind and act.lstrip().startswith("- ")):
-                    kong_plugin = ""
-                    kong_plugin_ind = -1
-                else:
-                    if kong_plugin == "mtls-auth" and _KONG_SKIP_CONSUMER_RE.search(act):
-                        emit("api-gateway-jwt-mtls-weak", "HIGH", "Kong Gateway mTLS-Auth Hardening",
-                             lineno, "Kong `mtls-auth` plugin enables `skip_consumer_lookup: true` without explicit consumer binding.",
-                             "kong-mtls-skip-consumer-lookup")
-                    m_kanon = _KONG_ANON_FALLBACK_RE.match(act)
-                    if m_kanon and m_kanon.group(1).lower() not in {"null", "none", "~", "false"}:
-                        emit("api-gateway-jwt-mtls-weak", "HIGH", "Kong Gateway Auth Hardening",
-                             lineno, f"Kong `{kong_plugin}` plugin configures `anonymous: {m_kanon.group(1)}` fallback (unauthenticated bypass on auth failure).",
-                             "kong-auth-anonymous-fallback")
-                    if kong_plugin == "jwt" and (_KONG_CLAIMS_EMPTY_RE.match(act) or _KONG_MAX_EXP_ZERO_RE.match(act)):
-                        emit("api-gateway-jwt-mtls-weak", "HIGH", "RFC 8725 / Kong Gateway JWT Hardening",
-                             lineno, "Kong `jwt` plugin disables `exp` claim enforcement (`claims_to_verify: []` or `maximum_expiration: 0`).",
-                             "kong-jwt-unbounded-expiration")
+                if kong_plugin == "jwt" and _KONG_CLAIMS_EXP_RE.match(act):
+                    kong_jwt["exp"] = True
+                if kong_plugin == "mtls-auth" and _KONG_SKIP_CONSUMER_RE.search(act):
+                    emit("api-gateway-jwt-mtls-weak", "HIGH", "Kong Gateway mTLS-Auth Hardening",
+                         lineno, "Kong `mtls-auth` plugin enables `skip_consumer_lookup: true` without explicit consumer binding.",
+                         "kong-mtls-skip-consumer-lookup")
+                m_kanon = _KONG_ANON_FALLBACK_RE.match(act)
+                if m_kanon and m_kanon.group(1).lower() not in {"null", "none", "~", "false"}:
+                    emit("api-gateway-jwt-mtls-weak", "HIGH", "Kong Gateway Auth Hardening",
+                         lineno, f"Kong `{kong_plugin}` plugin configures `anonymous: {m_kanon.group(1)}` fallback (unauthenticated bypass on auth failure).",
+                         "kong-auth-anonymous-fallback")
+                if kong_plugin == "jwt" and (_KONG_CLAIMS_EMPTY_RE.match(act) or _KONG_MAX_EXP_ZERO_RE.match(act)):
+                    kong_jwt["flagged"] = True
+                    emit("api-gateway-jwt-mtls-weak", "HIGH", "RFC 8725 / Kong Gateway JWT Hardening",
+                         lineno, "Kong `jwt` plugin disables `exp` claim enforcement (`claims_to_verify: []` or `maximum_expiration: 0`).",
+                         "kong-jwt-unbounded-expiration")
 
         # -- weak key generation in code / scripts
         if is_code or is_shell_like:
@@ -491,3 +509,4 @@ def scan_enterprise_estate(
                         emit("ssh-authorized-key-weak", "HIGH" if bits < 2048 else "MEDIUM", "NIST SP 800-131A Rev 2 / NSA PP-26-4956 (RSA >= 3072)",
                              lineno, f"authorized_keys grants access to a {bits}-bit RSA key.", f"authorized-key-rsa-{bits}")
     flush_kv()
+    close_kong_plugin()
