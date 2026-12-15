@@ -1546,6 +1546,52 @@ mod tests {
         assert!(o2.key_share_requires_hrr);
     }
 
+    fn hrr_selecting(group: u16) -> Vec<u8> {
+        let mut rec = build_hrr([0x13, 0x01], false);
+        // build_hrr ends with the key_share extension carrying 0x11EC; swap in `group`
+        let n = rec.len();
+        rec[n - 2..].copy_from_slice(&group.to_be_bytes());
+        rec
+    }
+
+    fn as_record(hs: &[u8]) -> Vec<u8> {
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(hs);
+        rec
+    }
+
+    #[test]
+    fn classic_then_hybrid_client_hello_then_hybrid_hrr_is_allowed() {
+        // OpenSSL `-groups X25519:X25519MLKEM768`: both groups listed, key share only for X25519.
+        let ch = as_record(&ch_with(&[0x001D, 0x11EC], &[(0x001D, 32)], &[0x1301, 0x1302], &[], 32));
+        let policy = TlsPolicy::new(true);
+        let mut obs = TlsObservations::default();
+        assert_eq!(inspect_tls_record_ex(&ch, &policy, &mut obs), FilterDecision::allow());
+        assert!(obs.key_share_requires_hrr);
+        // Legacy record-level wrapper used by the wire firewall gives the same verdict
+        assert_eq!(inspect_tls_handshake(&ch, true, false), FilterDecision::allow());
+
+        // Server answers with an HRR for X25519MLKEM768: allowed, selection recorded
+        let hrr_hybrid = hrr_selecting(0x11EC);
+        let mut obs_hrr = TlsObservations::default();
+        assert_eq!(inspect_tls_record_ex(&hrr_hybrid, &policy, &mut obs_hrr), FilterDecision::allow());
+        assert_eq!(obs_hrr.selected_group, 0x11EC);
+
+        // Server selecting the classic group (HRR or ServerHello path) is still dropped
+        assert_eq!(
+            inspect_tls_handshake(&hrr_selecting(0x001D), true, false),
+            FilterDecision::drop(DropReason::DisallowedGroupOrMissingAllowlist)
+        );
+
+        // Pure-classic offer (no allowlisted group listed at all) still drops at the ClientHello
+        let ch_classic = as_record(&ch_with(&[0x001D], &[(0x001D, 32)], &[0x1301], &[], 32));
+        assert_eq!(
+            inspect_tls_handshake(&ch_classic, true, false),
+            FilterDecision::drop(DropReason::DisallowedGroupOrMissingAllowlist)
+        );
+    }
+
     #[test]
     fn w2_grease_ech_allowed_by_default_and_blockable() {
         let ech: &[u8] = &[0x00, 0x00, 0x01, 0x00, 0x01, 0x7F, 0x00, 0x01, 0xAA, 0x00, 0x01, 0xBB];
