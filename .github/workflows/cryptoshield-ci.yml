@@ -4,8 +4,8 @@ on:
   push:
     branches: [main, "wave/**"]
   pull_request:
-    # "fix/**": stacked PRs whose base is another fix branch get CI too (the filter matches the base).
-    branches: [main, "wave/**", "fix/**"]
+    # "fix/**", "feat/**": stacked PRs whose base is another fix/feature branch get CI too (the filter matches the base).
+    branches: [main, "wave/**", "fix/**", "feat/**"]
 
 # Least privilege: read-only by default; only the job that uploads SARIF gets security-events: write.
 permissions:
