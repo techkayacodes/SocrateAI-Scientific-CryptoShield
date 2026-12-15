@@ -95,6 +95,10 @@ WEAK = [
      "api-gateway-jwt-mtls-weak", "apim-backend-validate_certificate_chain"),
     ("gw/kong_mtls.yaml", "_format_version: '3.0'\nplugins:\n  - name: mtls-auth\n    config:\n      skip_consumer_lookup: true\n      anonymous: guest-user\n",
      "api-gateway-jwt-mtls-weak", "kong-mtls-skip-consumer-lookup"),
+    ("gw/kong_jwt_default.yaml", "_format_version: '3.0'\nplugins:\n- name: jwt\n  config:\n    key_claim_name: iss\n",
+     "api-gateway-jwt-mtls-weak", "kong-jwt-exp-not-verified"),
+    ("gw/kong_svc_jwt.yaml", "_format_version: '3.0'\nservices:\n- name: booking\n  url: https://booking.internal\n  plugins:\n  - name: jwt\n    config:\n      claims_to_verify:\n      - nbf\n  routes:\n  - name: r1\n    paths: [/b]\n",
+     "api-gateway-jwt-mtls-weak", "kong-jwt-exp-not-verified"),
     ("gw/kong_jwt.yaml", "_format_version: '3.0'\nplugins:\n  - name: jwt\n    config:\n      claims_to_verify: []\n      maximum_expiration: 0\n",
      "api-gateway-jwt-mtls-weak", "kong-jwt-unbounded-expiration"),
 ]
@@ -133,6 +137,7 @@ HARDENED = [
     ("gw/apigee_ok.xml", "<!-- <SSLInfo><IgnoreValidationErrors>true</IgnoreValidationErrors></SSLInfo> -->\n<VerifyJWT name='VJ-OK'><Algorithm>ES384</Algorithm></VerifyJWT>\n<SSLInfo><Enabled>true</Enabled><ClientAuthEnabled>true</ClientAuthEnabled><IgnoreValidationErrors>false</IgnoreValidationErrors><Protocols><Protocol>TLSv1.3</Protocol></Protocols></SSLInfo>\n"),
     ("gw/apim_ok.xml", '<policies><inbound><validate-jwt header-name="Authorization" require-signed-tokens="true" require-expiration-time="true" /></inbound></policies>\n'),
     ("gw/apim_ok.tf", 'resource "azurerm_api_management_backend" "ok" {\n  tls {\n    validate_certificate_chain = true\n    validate_certificate_name  = true\n  }\n}\n'),
+    ("gw/kong_inline_ok.yaml", "_format_version: '3.0'\nplugins:\n- name: jwt\n  config:\n    claims_to_verify: [exp, nbf]\n    maximum_expiration: 900\n"),
     ("gw/kong_ok.yaml", "_format_version: '3.0'\nplugins:\n  - name: mtls-auth\n    config:\n      skip_consumer_lookup: false\n  - name: jwt\n    config:\n      claims_to_verify:\n        - exp\n      maximum_expiration: 900\n"),
 ]
 
@@ -167,6 +172,14 @@ class TestEnterpriseEstateRules(unittest.TestCase):
         noisy = [(f["rule_id"], f["location"], f["matched_token"]) for f in findings
                  if f["rule_id"] in ENTERPRISE_RULE_WORKSTREAMS or "desede" in f["matched_token"].lower()]
         self.assertEqual(noisy, [])
+
+    def test_kong_jwt_reports_once_per_plugin_at_its_name_line(self) -> None:
+        explicit = "_format_version: '3.0'\nplugins:\n- name: jwt\n  config:\n    claims_to_verify: []\n"
+        toks = [f["matched_token"] for f in _scan([("k/explicit.yaml", explicit)]) if f["rule_id"] == "api-gateway-jwt-mtls-weak"]
+        self.assertEqual(toks, ["kong-jwt-unbounded-expiration"])
+        nested = [w for w in WEAK if w[0] == "gw/kong_svc_jwt.yaml"][0]
+        locs = [f["location"] for f in _scan([nested[:2]]) if f["matched_token"] == "kong-jwt-exp-not-verified"]
+        self.assertEqual(locs, ["gw/kong_svc_jwt.yaml:6"])
 
     def test_severities_and_planner_mapping(self) -> None:
         sev = {f["matched_token"]: f["severity"] for f in _scan([w[:2] for w in WEAK])}
