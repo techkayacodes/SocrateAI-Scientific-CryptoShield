@@ -74,6 +74,8 @@ This section summarises the strategic conclusion of the [December 2026 independe
 
 Choose the deployment path that fits your team — **no enterprise license, no vendor lock-in, ~50 MB total RAM**:
 
+> **Small team or open-source maintainer?** [docs/SMALL_TEAMS.md](docs/SMALL_TEAMS.md) is a 15-minute path: one scan, a committed baseline so only *new* findings fail, a one-step GitHub Action (`action.yml`) with SARIF code-scanning alerts, and a pre-commit hook.
+
 | Deployment Mode | Setup Time | Cost / Footprint | What You Get Immediately | Command / Entry Point |
 | :--- | :---: | :---: | :--- | :--- |
 | **0. One-Command Quick-Protect (OSS & Enterprise CLI, Zero Dependencies)** | **60 sec** | Python 3.11 stdlib only (`pip install socrate-crypto`, works outside a checkout) | Preflight (`doctor`), full config + secret + X.509 cert (`--dir`) + JDK `java.security` + custody audit, CycloneDX 1.6 CBOM, non-lockout dry-run diffs, Option B strongSwan 5.9/6.0 selection, signed threat-feed verify, and staged rollout bundle | `socrate-crypto quick-protect --dir . --profile oss --out-dir ../cryptoshield-out` |

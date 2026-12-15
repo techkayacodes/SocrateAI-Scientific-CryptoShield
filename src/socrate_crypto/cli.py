@@ -595,6 +595,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_qp.add_argument("--skip-doctor", action="store_true", help="Skip local environment preflight checks.")
     p_qp.add_argument("--skip-feed", action="store_true", help="Skip signed threat-feed verification check.")
+    p_qp.add_argument("--baseline", type=Path, help="Baseline JSON from --write-baseline: only NEW findings count toward --fail-on "
+                      "(all findings are still reported; secret/key-leak rules are never baselined).")
+    p_qp.add_argument("--write-baseline", type=Path, help="Record the current findings as a baseline JSON (commit it to adopt incrementally).")
+    p_qp.add_argument("--sarif-out", type=Path, help="Write SARIF 2.1.0 for GitHub/GitLab code scanning (new findings only with --baseline).")
 
     args = parser.parse_args(argv)
 
@@ -1309,6 +1313,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 fail_on=args.fail_on,
                 skip_doctor=bool(args.skip_doctor),
                 skip_feed=bool(args.skip_feed),
+                baseline=args.baseline,
+                write_baseline=args.write_baseline,
+                sarif_out=args.sarif_out,
             )
             if args.format == "md":
                 print(render_quick_protect_markdown(rep))
