@@ -1,0 +1,18 @@
+# pre-commit hook (https://pre-commit.com). In a consumer repository's .pre-commit-config.yaml:
+#
+#   - repo: https://github.com/xaviercallens/SocrateAI-Scientific-CryptoShield
+#     rev: <tag or commit SHA>
+#     hooks:
+#       - id: cryptoshield
+#         args: [--baseline, .cryptoshield-baseline.json]   # optional: new findings only
+#
+# The whole tree is scanned read-only (crypto findings depend on context across files): about 1 s for a small
+# service, about 10 s for a 230-file project. On large repositories add `stages: [pre-push]` to the hook entry.
+# Output appears only when the hook fails.
+- id: cryptoshield
+  name: CryptoShield quick-protect (crypto policy, secret leaks, certificates)
+  entry: socrate-crypto quick-protect --dir . --profile oss --skip-doctor --skip-feed --format md
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit, pre-push, manual]

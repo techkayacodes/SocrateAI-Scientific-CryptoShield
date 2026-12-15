@@ -25,7 +25,7 @@ from typing import List, Optional
 from .ai_math_risk import ai_math_markdown_report, evaluate_all_deployed_algorithms
 from .attack_sim import run_all_attack_simulations
 from .bn254_migration import audit_bn254_directory
-from .cbom import build_cyclonedx_cbom
+from .cbom import _iter_certificate_sources, build_cyclonedx_cbom
 from .classical_models import (
     grobner_basis_pdp_scaling,
     simulate_semaev_s3_toy_curve,
@@ -70,7 +70,11 @@ from .quantum_models import (
 )
 from .risk_engine import rank_all_curves, to_markdown_table
 from .runux_policy import generate_wave3_patch_kit
-from .secp256k1_custody import audit_btc_output_descriptors_file, audit_secp256k1_custody_file
+from .secp256k1_custody import (
+    audit_btc_output_descriptors_file,
+    audit_eip712_file,
+    audit_secp256k1_custody_file,
+)
 from .secure_mem import ZeroizingSecretBuf, disable_core_dumps
 from .shield_gui import create_shield_http_server
 from .siem_governance import (
@@ -88,6 +92,8 @@ from .standard_matcher import (
     propose_standard_migration_matrix,
     standard_matrix_to_markdown,
 )
+from .quick_protect import render_quick_protect_markdown, run_quick_protect
+from ._data import DEFAULT_THREAT_FEED, resolve_data_file
 from .threat_feed import (
     MAX_FEED_BYTES,
     apply_threat_feed_update,
@@ -115,13 +121,14 @@ from .user_rex import (
 
 
 def run_math_simulations() -> dict:
-    """Execute all peer-reviewed mathematical verifications and scaling models."""
+    """Run the toy identity checks (VERIFIED_MATH) and the tagged scaling models."""
     legendre_check = verify_legendre_compression_invariant(p=1009, a=0, b=7)
     semaev_check = simulate_semaev_s3_toy_curve(p=251, a=0, b=7, factor_base_size=16)
     grobner_comparison = {
         "prime_field_256_m3": grobner_basis_pdp_scaling(field_bits=256, m_arity=3, extension_degree_d=1),
         "prime_field_384_m3": grobner_basis_pdp_scaling(field_bits=384, m_arity=3, extension_degree_d=1),
-        "binary_extension_233_m3": grobner_basis_pdp_scaling(field_bits=233, m_arity=3, extension_degree_d=8),
+        # 233 is prime, so the only descent is to F_2 (d = 233); d must divide the extension degree.
+        "binary_extension_233_m3": grobner_basis_pdp_scaling(field_bits=233, m_arity=3, extension_degree_d=233),
     }
     regev_profiles = [
         asdict(estimate_regev_curve_extension(CURVE_CATALOG[name]))
@@ -191,6 +198,8 @@ def generate_full_reports(out_dir: Path) -> None:
             f"- Curves verified: **{seeds['total_curves']} / {seeds['total_curves']}**",
             f"- Exact POSIX `srand48`/`drand48` seed match: **{seeds['all_seeds_matched']}**",
             f"- Exact FIPS 186-4 / X9.62 SHA-1 `b^2 * c == -27 (mod p)` verified: **{seeds['all_fips_sha1_verified']}**",
+            f"- Interpretation: {seeds['interpretation']}",
+            f"- Discovery attribution: {seeds['discovery_attribution']}",
             "",
             "| Curve | Unix Timestamp | UTC Time | Candidate # | Reproduced 160-bit Seed | Match | SHA-1→b |",
             "| :--- | ---: | :--- | ---: | :--- | :---: | :---: |",
@@ -206,21 +215,24 @@ def generate_full_reports(out_dir: Path) -> None:
     md_lines.extend(
         [
             "",
-            "## 3. Executable Peer-Reviewed Mathematical Mechanism Verifications",
+            "## 3. Toy Identity Checks and Tagged Scaling Models",
             "",
-            "### 3.1 Chevignard, Fouque & Schrottenloher (`ePrint 2026/280`) — Inversion-Free Legendre Compression",
+            "### 3.1 Legendre-Symbol Identity Behind Inversion-Free Output Compression (`VERIFIED_MATH`, toy curve)",
+            "- Scope: checks the one-line identity `(X/p) = (x/p)` for Jacobian `X = x*Z^2`; this is **not** a verification of `ePrint 2026/280` (`PREPRINT`, unverifiable from public sources at time of review).",
             f"- Curve tested: `{leg['curve']}`, generator `{leg['generator']}`",
-            f"- Subgroup points walked with **0 modular inversions** (Jacobian coordinates): **{leg['subgroup_points_checked']}**",
+            f"- Subgroup points walked: **{leg['subgroup_points_checked']}**; inversions counted in the Jacobian walk: **{leg['inversions_used_in_jacobian_walk']}** (plus {leg['inversions_used_for_affine_reference']} for the affine reference values)",
             f"- Legendre symbol mismatches `(X/p) != (x_affine/p)`: **{leg['legendre_mismatches']}** (`invariant_holds_100_pct = {leg['invariant_holds_100_pct']}`)",
             "",
-            "### 3.2 Semaev Summation Polynomial `S_3(x1, x2, x3)` & Gröbner-Basis PDP Scaling",
+            "### 3.2 Semaev Summation Polynomial `S_3(x1, x2, x3)` (`VERIFIED_MATH`) & Gröbner-Basis PDP Sketch (`HYPOTHETICAL`)",
             f"- Toy curve tested: `{sem['toy_curve']}` (order {sem['curve_order_incl_infinity']}, factor base |F|={sem['factor_base_size']})",
             f"- Target multiples decomposed via `S_3(x1, x2, x(R)) == 0 (mod p)`: **{sem['s3_decompositions_found']}** / {sem['targets_tested']} tested; group-law verified: **{sem['s3_group_law_verified']}** ({sem['identity_accuracy_pct']:.1f}%)",
-            f"- Macaulay / Gröbner scaling (`m=3`): prime 256-bit `{gb_p256['regime']}` (~`2^{gb_p256['estimated_total_log2']}`) vs. binary extension 233-bit `{gb_b233['regime']}` (~`2^{gb_b233['estimated_total_log2']}`).",
+            f"- Macaulay / Gröbner sketch (`m=3`, `HYPOTHETICAL` d_reg and barrier terms): prime 256-bit `{gb_p256['regime']}` (~`2^{gb_p256['estimated_total_log2']}`) vs. binary extension 233-bit `{gb_b233['regime']}` (~`2^{gb_b233['estimated_total_log2']}`).",
             "",
-            "### 3.3 Regev (2023) / Ekerå–Gärtner (2024) Multi-Dimensional Quantum-Classical Curve Extensions",
+            "### 3.3 Regev-Style Profile for Curves (`HYPOTHETICAL`)",
             "",
-            "| Curve | Parallel Runs `d` | Lattice Dim `d+1` | Est. Depth Speedup vs Shor | Small-Coeff Advantage |",
+            "No paper gives a Regev-type depth speedup for ECDLP. `d` reuses Regev's factoring parameterisation (`EXTRAPOLATED`); the depth figure uses unsourced constants (`HYPOTHETICAL`).",
+            "",
+            "| Curve | Parallel Runs `d` (EXTRAPOLATED) | Lattice Dim `d+1` | Depth Factor vs Shor (HYPOTHETICAL) | Small-Coeff Advantage (HYPOTHETICAL) |",
             "| :--- | ---: | ---: | ---: | :---: |",
         ]
     )
@@ -308,6 +320,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_desc.add_argument("--file", type=Path, required=True, help="Path to BIP-380 output descriptor file (JSON or text).")
 
+    p_e712 = sub.add_parser(
+        "audit-eip712",
+        help="Wave B5.4: Audit offline EIP-712 / Permit2 / Safe typed-data JSON payload before hardware-wallet signing.",
+    )
+    p_e712.add_argument("--file", type=Path, required=True, help="Path to EIP-712 typed-data JSON file.")
+    p_e712.add_argument("--max-deadline-seconds", type=int, default=86400, help="Maximum allowed future deadline window in seconds (default 86400).")
+    p_e712.add_argument("--allowed-spenders", default=None, help="Optional comma-separated allowlist of checksummed 20-byte spender addresses.")
+
     p_w2 = sub.add_parser(
         "wave2-patch-kit",
         help="Wave 2: Generate EIP-2537 BLS12-381 verifier, STARK checklist & secp256k1 Commit-Reveal Vault kit.",
@@ -367,6 +387,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_ind_plan.add_argument("--dir", type=Path, required=True, help="Target repository/config directory to analyze (read-only).")
     p_ind_plan.add_argument("--custody-manifest", type=Path, help="Optional offline secp256k1 custody manifest JSON.")
+    p_ind_plan.add_argument(
+        "--ike-version-hint",
+        help="Optional strongSwan version hint (e.g. '5.9.13' or '6.0.1'); defaults safely to 5.9 LTS unless >= 6.0 is confirmed.",
+    )
 
     p_ep = sub.add_parser(
         "audit-endpoint",
@@ -402,9 +426,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         "threat-feed",
         help="Updatable Threat-Intel Feed (v1.6.0): Verify (pinned ECDSA-P384 / HMAC), apply, fetch (HTTPS SSRF-hardened), or export CryptoShield threat feeds.",
     )
-    p_feed.add_argument("--feed", type=Path, default=Path("feeds/cryptoshield_threat_feed_v1.json"), help="Active threat-feed JSON path.")
+    p_feed.add_argument(
+        "--feed",
+        type=Path,
+        default=None,
+        help=(
+            "Active threat-feed JSON path (default: feeds/cryptoshield_threat_feed_v1.json in the working directory; "
+            "for reads, the copy shipped with the package when that file is absent)."
+        ),
+    )
     p_feed.add_argument("--verify", action="store_true", help="Verify schema, SHA-256 digest, asymmetric signature & epistemic tags of --feed.")
-    p_feed.add_argument("--require-signed", action="store_true", help="Fail closed unless feed carries a valid pinned ECDSA-P384 signature or valid HMAC-SHA384.")
+    p_feed.add_argument("--require-signed", action="store_true", help="Kept for compatibility: a valid pinned ECDSA-P384 signature or HMAC-SHA384 is now required by default.")
+    p_feed.add_argument("--allow-unsigned", action="store_true", help="Lab use only: accept a feed that carries only a self-computed SHA-256 (no signature).")
+    p_feed.add_argument("--allow-legacy-no-expiry", action="store_true", help="Accept applying a feed that has no signed expires_utc (schema 1.0 feeds signed before expiry existed).")
+    p_feed.add_argument("--trusted-keys-file", type=Path, help="JSON object {key_id: P-384 public key PEM} replacing the built-in pinned feed key set.")
+    p_feed.add_argument("--revoked-key-id", action="append", default=[], help="Feed signer key id to reject (repeatable).")
     p_feed.add_argument("--apply", type=Path, help="Verify and atomically apply a local threat-feed JSON update onto --feed.")
     p_feed.add_argument("--fetch-url", help="Fetch an HTTPS threat-feed JSON (SSRF-hardened, no redirects) and apply onto --feed.")
     p_feed.add_argument("--export-default", type=Path, help="Write the built-in sealed default threat feed JSON to a file.")
@@ -441,7 +477,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_crowd.add_argument("--aggregate", type=Path, help="Directory of community AttackReport JSON files to verify & quorum-aggregate.")
     p_crowd.add_argument("--into-feed", type=Path, default=Path("feeds/cryptoshield_threat_feed_v1.json"), help="Target threat feed JSON for --aggregate.")
     p_crowd.add_argument("--feed-hmac-env", help="Optional environment variable holding >=32-char HMAC-SHA384 feed verification/signing secret.")
-    p_crowd.add_argument("--min-quorum", type=int, default=2, help="Minimum distinct anonymous shields required to promote a crowd alert (default: 2).")
+    p_crowd.add_argument("--min-quorum", type=int, default=2, help="Minimum distinct GitHub submitters required to promote a crowd alert (default: 2).")
+    p_crowd.add_argument("--submitters-json", type=Path, help="JSON object {report file name: GitHub login of the PR author}, produced by the merge workflow from PR provenance.")
+    p_crowd.add_argument("--allow-unattributed-reports", action="store_true", help="Local single-operator use only: count self-chosen reporter_anon_id values towards quorum (NOT Sybil-resistant).")
     p_crowd.add_argument("--write-feed", action="store_true", help="Atomically write promoted quorum alerts into --into-feed.")
 
     p_rex = sub.add_parser(
@@ -521,6 +559,47 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_cdiff.add_argument("--allow-empty", action="store_true", help="Allow empty baseline/candidate CBOMs.")
     p_cdiff.add_argument("--out", type=Path, help="Optional output JSON report path (refuses symlinks fail-closed).")
 
+    p_qp = sub.add_parser(
+        "quick-protect",
+        help="One-command OSS & Enterprise quick protection: preflight, full config+cert+secret audit, CycloneDX 1.6 CBOM, non-lockout dry-run diffs, version-matched Plan B templates & staged rollout bundle.",
+    )
+    p_qp.add_argument("--dir", type=Path, required=True, help="Target repository/config directory to analyze (strictly read-only).")
+    p_qp.add_argument(
+        "--profile",
+        choices=["oss", "enterprise"],
+        default="oss",
+        help="Protection profile: 'oss' (fast dev CI, default fail-on=critical) or 'enterprise' (strict SecOps/CBOM/monitor->enforce, default fail-on=high).",
+    )
+    p_qp.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to write self-contained protection bundle (report JSON, Markdown summary, cbom.cdx.json, dry_run_patches/, recommended_templates/).",
+    )
+    p_qp.add_argument(
+        "--ike-version-hint",
+        default=None,
+        help="Optional strongSwan version hint (e.g. '5.9.13' or '6.0.1') for Option B template selection.",
+    )
+    p_qp.add_argument(
+        "--fail-on",
+        choices=["none", "critical", "high", "medium"],
+        default=None,
+        help="Exit with code 1 when findings reach this severity (defaults: critical for oss, high for enterprise).",
+    )
+    p_qp.add_argument(
+        "--format",
+        choices=["json", "md"],
+        default="json",
+        help="Stdout output format: 'json' (default) or 'md' (Markdown playbook).",
+    )
+    p_qp.add_argument("--skip-doctor", action="store_true", help="Skip local environment preflight checks.")
+    p_qp.add_argument("--skip-feed", action="store_true", help="Skip signed threat-feed verification check.")
+    p_qp.add_argument("--baseline", type=Path, help="Baseline JSON from --write-baseline: only NEW findings count toward --fail-on "
+                      "(all findings are still reported; secret/key-leak rules are never baselined).")
+    p_qp.add_argument("--write-baseline", type=Path, help="Record the current findings as a baseline JSON (commit it to adopt incrementally).")
+    p_qp.add_argument("--sarif-out", type=Path, help="Write SARIF 2.1.0 for GitHub/GitLab code scanning (new findings only with --baseline).")
+
     args = parser.parse_args(argv)
 
     if args.command == "verify-seeds":
@@ -554,6 +633,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             out["pem_audit"] = audit_pem_chain(args.pem)
         if args.dir:
             out["config_audit"] = audit_config_directory(args.dir)
+            # The config scan reads certificates as text only, so a P-256 issuing CA inside fullchain.pem or a DER
+            # .crt is never parsed there. Apply the same X.509 rules as --pem to every certificate file in the tree.
+            cert_audits = []
+            for rel_path, pem_text in _iter_certificate_sources(args.dir):
+                try:
+                    res = audit_pem_chain(pem_text)
+                except (ValueError, OSError) as exc:
+                    cert_audits.append({"file": rel_path, "error": str(exc)})
+                    continue
+                except subprocess.CalledProcessError:
+                    # One unparsable certificate must not abort the whole directory audit.
+                    cert_audits.append({"file": rel_path, "error": "openssl could not parse this certificate"})
+                    continue
+                res["chain_file"] = rel_path
+                cert_audits.append({"file": rel_path, **res})
+            out["certificate_audits"] = cert_audits
+            out["certificate_finding_count"] = sum(len(a.get("findings", [])) for a in cert_audits)
         print(json.dumps(out, indent=2))
         return 0
 
@@ -635,6 +731,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps({"descriptor_audit": "SocrateAI-BIP380", "error": str(exc)}, indent=2), file=sys.stderr)
             return 2
 
+    if args.command == "audit-eip712":
+        try:
+            sp_list = None
+            if args.allowed_spenders is not None:
+                sp_list = [s.strip() for s in args.allowed_spenders.split(",") if s.strip()]
+                if not sp_list:
+                    raise ValueError("--allowed-spenders must specify at least one valid 20-byte address")
+            res = audit_eip712_file(
+                args.file,
+                max_deadline_seconds=args.max_deadline_seconds,
+                allowed_spenders=sp_list,
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res["verdict"] == "PASS_EIP712_POLICY" else 1
+        except (ValueError, OSError, UnicodeDecodeError, RecursionError, json.JSONDecodeError) as exc:
+            print(json.dumps({"eip712_audit": "SocrateAI-EIP712", "error": str(exc)}, indent=2), file=sys.stderr)
+            return 2
+
     if args.command == "wave2-patch-kit":
         manifest = generate_wave2_patch_kit(args.out)
         print(json.dumps(manifest, indent=2))
@@ -707,7 +821,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "industry-plan":
         try:
-            res = generate_industry_remediation_plan(args.dir, custody_manifest=args.custody_manifest)
+            res = generate_industry_remediation_plan(
+                args.dir,
+                custody_manifest=args.custody_manifest,
+                ike_version_hint=args.ike_version_hint,
+            )
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
             print(json.dumps({"plan": "SocrateAI-CryptoShield-Industry-Plan-B", "error": str(exc)}, indent=2))
             return 2
@@ -758,6 +876,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "threat-feed":
+        # Writes (--apply / --fetch-url) keep the working-directory default and never target the bundled copy;
+        # reads (--verify) fall back to the feed shipped in the package when run outside a checkout (E-4).
+        feed_for_write = args.feed if args.feed is not None else Path(DEFAULT_THREAT_FEED)
+        feed_for_read = args.feed if args.feed is not None else resolve_data_file(DEFAULT_THREAT_FEED)
         hmac_buf: Optional[ZeroizingSecretBuf] = None
         if args.feed_hmac_env:
             disable_core_dumps()
@@ -778,31 +900,51 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 print(json.dumps({"exported": str(args.export_default), "sequence_number": doc["sequence_number"], "feed_sha256": doc["feed_sha256"]}, indent=2))
                 return 0
+            if args.allow_unsigned and args.require_signed:
+                raise ValueError("--allow-unsigned and --require-signed are mutually exclusive")
+            feed_require_signed = not bool(args.allow_unsigned)
+            feed_trusted_keys = None
+            if args.trusted_keys_file is not None:
+                feed_trusted_keys = strict_json_loads(
+                    read_regular_file_bounded(args.trusted_keys_file, 256 * 1024).decode("utf-8")
+                )
+                if not isinstance(feed_trusted_keys, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in feed_trusted_keys.items()
+                ):
+                    raise ValueError("--trusted-keys-file must hold a JSON object {key_id: PEM}")
             if args.apply is not None:
                 raw_bytes = read_regular_file_bounded(args.apply, MAX_FEED_BYTES)
                 incoming = strict_json_loads(raw_bytes.decode("utf-8"))
                 receipt = apply_threat_feed_update(
                     incoming,
-                    args.feed,
+                    feed_for_write,
                     hmac_key=hmac_buf,
-                    require_signed=bool(args.require_signed),
+                    require_signed=feed_require_signed,
+                    trusted_keys=feed_trusted_keys,
+                    revoked_key_ids=args.revoked_key_id,
+                    allow_legacy_no_expiry=bool(args.allow_legacy_no_expiry),
                 )
                 print(json.dumps(receipt, indent=2))
                 return 0
             if args.fetch_url is not None:
                 receipt = fetch_and_apply_remote_feed(
                     args.fetch_url,
-                    args.feed,
+                    feed_for_write,
                     hmac_key=hmac_buf,
                     require_signed=True,
+                    trusted_keys=feed_trusted_keys,
+                    revoked_key_ids=args.revoked_key_id,
+                    allow_legacy_no_expiry=bool(args.allow_legacy_no_expiry),
                 )
                 print(json.dumps(receipt, indent=2))
                 return 0
-            # M1: Always pass args.feed explicitly so missing files fail closed (exit 2)
+            # M1: Always pass the feed path explicitly so missing files fail closed (exit 2)
             _doc, summary = load_threat_feed(
-                args.feed,
+                feed_for_read,
                 hmac_key=hmac_buf,
-                require_signed=bool(args.require_signed),
+                require_signed=feed_require_signed,
+                trusted_keys=feed_trusted_keys,
+                revoked_key_ids=args.revoked_key_id,
             )
             print(json.dumps(summary, indent=2))
             return 0
@@ -923,12 +1065,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
         try:
             if args.aggregate is not None:
+                submitters = None
+                if args.submitters_json is not None:
+                    submitters = strict_json_loads(
+                        read_regular_file_bounded(args.submitters_json, 1024 * 1024).decode("utf-8")
+                    )
                 res = aggregate_crowd_reports_into_feed(
                     args.aggregate,
                     args.into_feed,
                     min_quorum=args.min_quorum,
                     hmac_key=hmac_buf,
                     write_update=bool(args.write_feed),
+                    submitter_by_file=submitters,
+                    allow_unattributed_reports=bool(args.allow_unattributed_reports),
                 )
                 print(json.dumps(res, indent=2))
                 return 0 if res["rejected_reports_count"] == 0 else 1
@@ -1150,6 +1299,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         except (OSError, ValueError, UnicodeDecodeError, RecursionError, json.JSONDecodeError) as exc:
             print(
                 json.dumps({"tool": "SocrateAI-WaveB6.2-CBOM-Diff", "error": sanitize_doctor_text(str(exc))}, indent=2),
+                file=sys.stderr,
+            )
+            return 2
+
+    if args.command == "quick-protect":
+        try:
+            rep = run_quick_protect(
+                args.dir,
+                profile=args.profile,
+                out_dir=args.out_dir,
+                ike_version_hint=args.ike_version_hint,
+                fail_on=args.fail_on,
+                skip_doctor=bool(args.skip_doctor),
+                skip_feed=bool(args.skip_feed),
+                baseline=args.baseline,
+                write_baseline=args.write_baseline,
+                sarif_out=args.sarif_out,
+            )
+            if args.format == "md":
+                print(render_quick_protect_markdown(rep))
+            else:
+                print(json.dumps(rep, indent=2, allow_nan=False))
+            return int(rep["exit_code"])
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError, json.JSONDecodeError) as exc:
+            print(
+                json.dumps({"tool": "SocrateAI-CryptoShield-Quick-Protect", "error": sanitize_doctor_text(str(exc))}, indent=2),
                 file=sys.stderr,
             )
             return 2

@@ -7,7 +7,7 @@ source/config files against:
   DSA, EdDSA, pairings, RSA < 3072, RSA-PSS SHA-1, deprecated DH/IKE groups, and TLS < 1.3.
 - Google Chrome 164 Policy (Mar 15, 2027 00:00:00 UTC): Rejects P-256 and non-allowlisted CA
   keys across roots, intermediates, v1 implicit self-signed roots, and chain issuers.
-- NSA CNSA 2.0 & NIST IR 8547 (Oct 27, 2026) post-quantum migration baselines.
+- NSA CNSA 2.0 and NIST IR 8547 ipd (initial public draft, Nov 2024): 112-bit deprecated after 2030, RSA/ECC disallowed after 2035 (post-quantum migration baselines).
 """
 
 from __future__ import annotations
@@ -21,9 +21,13 @@ import math
 import re
 import subprocess
 import tempfile
+import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+from ._bip39_english import BIP39_INDEX, bip39_checksum_valid
+from .enterprise_estate_rules import scan_enterprise_estate
 
 
 @dataclass(frozen=True)
@@ -108,7 +112,7 @@ CONFIG_AUDIT_RULES: Sequence[Tuple[str, str, str, str, str, str]] = (
         "crypto-deprecated-dh-ike",
         "HIGH",
         "NSA PP-26-4956 Action 2 / RFC 8784",
-        r"(?:\b(?:modp(?:768|1024|1536|2048)|modp1024s160|modp2048s(?:224|256)|ffdhe2048|ecp(?:192|224)|dh_group_(?:1|2|5|14|2[234])|diffie-hellman-group(?:1|2|5|14)-sha\d+|diffie-hellman-group-exchange-sha(?:1|256)|ssh-dss|ssh-rsa)\b|\bkeyexchange\s*=\s*ikev1\b|\bikev2\s*=\s*(?:no|never|permit|propose)\b|\bppk\s*=\s*(?:no|never|permit)\b|\bppk_required\s*=\s*(?:no|false|0)\b)",
+        r"(?:\b(?:modp(?:768|1024|1536|2048)|modp1024s160|modp2048s(?:224|256)|ffdhe2048|ecp(?:192|224)|dh_group_(?:1|2|5|14|2[234])|diffie-hellman-group(?:1|2|5|14)-sha\d+|diffie-hellman-group-exchange-sha(?:1|256)|ssh-dss|ssh-rsa)\b|\bkeyexchange\s*=\s*ikev1\b|\bikev2\s*=\s*(?:no|never|permit|propose)\b|\bppk\s*=\s*(?:no|never)\b|\bppk_required\s*=\s*(?:no|false|0)\b)",
         "Deprecated Diffie-Hellman / IKE group (incl. IKEv1, RFC 5114 groups 22-24, weak/disabled RFC 8784 PPK) or legacy SSH RSA/DSA/DH-GEX algorithm detected.",
         "Disable IKEv1 & deprecated DH/IKE/SSH algorithms; enforce IKEv2 ECP-384 (dh20) + mandatory RFC 8784 PPK, or OpenSSH mlkem768x25519-sha256 + ecdsa-sha2-nistp384.",
     ),
@@ -132,7 +136,7 @@ CONFIG_AUDIT_RULES: Sequence[Tuple[str, str, str, str, str, str]] = (
         "tls-legacy-protocol",
         "HIGH",
         "NSA PP-26-4956 Action 2",
-        r"\b(?:tlsv1\.[012](?!\d)|tlsv1(?!\.\d)|tlsv1(?:\.[012])?_\d{4}|sslv[23]|protocol_tlsv1(?:_[12])?|VersionTLS1[012]|ELBSecurityPolicy-(?:201[1-6]-\d{2}|FS-2018-06|(?:TLS|FS)-1-[012]-[A-Za-z0-9-]+|TLS13-1-[012]-[A-Za-z0-9-]+))\b",
+        r"\b(?:tlsv1\.[012](?!\d)|tlsv1_[012]|tlsv1(?!\.\d)|tlsv1(?:\.[012])?_\d{4}|sslv[23]|protocol_tlsv1(?:_[12])?|VersionTLS1[012]|ELBSecurityPolicy-(?:201[1-6]-\d{2}|FS-2018-06|(?:TLS|FS)-1-[012]-[A-Za-z0-9-]+|TLS13-1-[012]-[A-Za-z0-9-]+))\b",
         "Legacy TLS/SSL protocol (< TLS 1.3, Traefik VersionTLS10-12, AWS ALB TLS<=1.2, or CloudFront TLSv1.2_2025/older) configured; blocks RFC 10024 PQ hybrid key agreement.",
         "Enforce TLS 1.3 minimum (`VersionTLS13`, `ELBSecurityPolicy-TLS13-1-3-PQ-2025-09`, CloudFront `TLSv1.3_2025`, or OpenSSL 3.5+ `MinProtocol = TLSv1.3`).",
     ),
@@ -140,7 +144,7 @@ CONFIG_AUDIT_RULES: Sequence[Tuple[str, str, str, str, str, str]] = (
         "crypto-forbidden-symmetric-cipher",
         "CRITICAL",
         "NIST SP 800-131A Rev 2 / RFC 7465 / CNSA 2.0",
-        r"(?<![A-Za-z0-9!])(?<![:,\s]-)(?:aes[-_/]?(?:128|192|256)?[-_/]?ecb|mode_ecb|des[-_]?ede3(?:[-_]?cbc)?|des[-_]?cbc3(?:[-_]?sha)?|3des(?:_ede_cbc)?|triple[-_]?des|rc4(?:[-_]?(?:128|sha|md5))?|arc4)(?![A-Za-z0-9])",
+        r"(?<![A-Za-z0-9!])(?<![:,\s]-)(?:aes[-_/]?(?:128|192|256)?[-_/]?ecb|mode_ecb|des[-_]?ede3(?:[-_]?cbc)?|desede(?!-[a-z])|des/(?:cbc|ecb|cfb|ofb|ctr)|des[-_]?cbc3(?:[-_]?sha)?|3des(?:_ede_cbc)?|triple[-_]?des|rc4(?:[-_]?(?:128|sha|md5))?|arc4)(?![A-Za-z0-9])",
         "Forbidden non-AEAD or broken symmetric cipher (AES-ECB, 3DES/DES-EDE3/DES-CBC3, or RC4/ARC4) detected.",
         "Replace immediately with authenticated AES-256-GCM (FIPS 197 + SP 800-38D) or ChaCha20-Poly1305 on TLS 1.3.",
     ),
@@ -148,7 +152,7 @@ CONFIG_AUDIT_RULES: Sequence[Tuple[str, str, str, str, str, str]] = (
         "crypto-weak-hash",
         "MEDIUM",
         "CNSA 2.0 / FIPS 180-4",
-        r"\b(?:hashlib\.md5|hashlib\.sha1|hashlib\.new\(['\"](?:md5|sha1)['\"]\)|createHash\(['\"](?:md5|sha1)['\"]\)|sha1WithRSAEncryption|ecdsa-with-SHA1|hmac-sha1)\b",
+        r"\b(?:MessageDigest\.getInstance\(\s*['\"](?:MD5|MD2|SHA-?1)|DigestUtils\.(?:md5|sha1|sha)(?:Hex)?|(?:MD5|SHA1)\.Create|(?:MD5|SHA1)(?:CryptoServiceProvider|Managed)|hashlib\.md5|hashlib\.sha1|hashlib\.new\(['\"](?:md5|sha1)['\"]\)|createHash\(['\"](?:md5|sha1)['\"]\)|sha1WithRSAEncryption|ecdsa-with-SHA1|hmac-sha1)\b",
         "Weak hash algorithm (MD5/SHA-1) detected in cryptographic context.",
         "Use SHA-384 or SHA-512 (CNSA 2.0) or SHA-256 minimum for non-NSS applications.",
     ),
@@ -156,28 +160,53 @@ CONFIG_AUDIT_RULES: Sequence[Tuple[str, str, str, str, str, str]] = (
         "sec-hardcoded-private-key",
         "CRITICAL",
         "OWASP / omer-metin Cybersecurity Validations",
-        r"-----BEGIN (?:EC |RSA |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
+        r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY-----",
         "Hardcoded private key material detected in file.",
         "Remove private key from source control, rotate immediately, and use HSM/KMS or secrets vault.",
     ),
 )
 
+# Secret header rules kept out of CONFIG_AUDIT_RULES (whose rule ids map to Plan B workstreams);
+# unmapped rule ids fall back to the B4/P1 secret-hygiene workstream in `industry_plan_b`.
+EXTRA_SECRET_RULES: Sequence[Tuple[str, str, str, str, str, str]] = (
+    (
+        "sec-pgp-private-key-block",
+        "CRITICAL",
+        "OWASP / RFC 9580 OpenPGP Secret-Key Hygiene",
+        r"-----BEGIN PGP PRIVATE KEY BLOCK-{5}",  # `-{5}` so this source line does not match itself
+        "OpenPGP secret-key block (ASCII armor) detected in file.",
+        "Remove the secret key from source control, revoke/rotate the OpenPGP key, and keep it on a hardware token or in a vault.",
+    ),
+)
+
+# Since D5 the secret rules (`sec-*`) run on EVERY file whose content sniffs as text (UTF-8/UTF-16),
+# gzip, or a DER/PKCS#12/JKS container, regardless of name. The extension/basename lists below now only
+# scope the crypto-INVENTORY rules (curves, TLS versions, ciphers) so prose such as README files does
+# not produce inventory noise.
 SCANNABLE_EXTENSIONS = {
     ".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".php",
     ".rs", ".sol", ".cairo", ".java", ".kt", ".kts", ".cs", ".c", ".cpp", ".h",
     ".conf", ".cnf", ".cf", ".cfg", ".ini", ".ovpn", ".gitconfig", ".desc", ".rego", ".yaml", ".yml", ".json", ".hujson", ".toml", ".tf", ".hcl", ".nginx",
     ".env", ".sh", ".txt", ".properties", ".xml", ".pem", ".key", ".crt",
+    ".security",  # JDK java.security and -Djava.security.properties override files (jdk.tls.namedGroups, ...)
+    # Enterprise estates: ASP.NET web.config/app.config, IBM MQ MQSC scripts, Terraform variable files,
+    # Groovy/Scala JVM code, WSDL/XSD (WS-Security policies), yum/dnf .repo files.
+    ".config", ".mqsc", ".tfvars", ".groovy", ".scala", ".wsdl", ".xsd", ".repo",
 }
 
 SCANNABLE_BASENAMES = {
     "sshd_config", "ssh_config", "Dockerfile", "swanctl.conf", "openssl.cnf", "kong.conf",
     "Makefile", "GNUmakefile", ".env", ".env.local", ".env.production",
     ".gitconfig", "gitconfig", "gpg.conf", "gpg-agent.conf", ".gitlab-ci.yml",
+    "authorized_keys", "authorized_keys2", "Jenkinsfile",
 }
 
 BINARY_KEY_EXTENSIONS = {".der", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".p8", ".pkcs8", ".pkcs12", ".bks"}
 
-MAX_SCANNABLE_TEXT_BYTES = 2 * 1024 * 1024
+MAX_SCANNABLE_TEXT_BYTES = 2 * 1024 * 1024  # head window read in full; larger files get head + tail windows
+_TAIL_SCAN_BYTES = 1024 * 1024
+_MAX_LINE_COUNT_BYTES = 256 * 1024 * 1024  # beyond this, tail findings report line numbers relative to the tail
+_MAX_GZIP_DECOMPRESSED_BYTES = MAX_SCANNABLE_TEXT_BYTES
 _MAX_BINARY_INSPECT_BYTES = 4096
 _MAX_LINE_SCAN_LEN = 65536
 _LONG_LINE_CHUNK_SIZE = 32768
@@ -202,7 +231,7 @@ _NEXT_ASSIGN_RE = re.compile(r"\s+[A-Za-z_][A-Za-z0-9_]*\s*[=:]")
 # Matches headerless standard/URL-safe Base64-encoded PEM (`LS0tLS1CRUdJTi`) or ASN.1 DER SEQUENCE (`M...` >= 36 chars,
 # verified structurally by decoding the first bytes via `_detect_binary_key_container`).
 _HEADERLESS_PEM_ASN1_B64_RE = re.compile(
-    r"(?<![A-Za-z0-9+/_-])((?:LS0tLS1CRUdJTi|M[A-Za-z0-9+/_-]{3})[A-Za-z0-9+/_-]{32,}={0,2})(?![A-Za-z0-9+/_=-])"
+    r"(?<![A-Za-z0-9+/_-])((?:LS0tLS1CRUdJTi|M[A-Za-z0-9+/_-]{3}|T[UF][A-Za-z0-9+/_-]{2})[A-Za-z0-9+/_-]{32,}={0,2})(?![A-Za-z0-9+/_=-])"
 )
 # Covers standard & URL-safe Base64 secrets from 32B unpadded (43 chars) up to 128B RFC 8784 PPKs (172-176 chars).
 _SECRET_B64_RE = re.compile(
@@ -222,197 +251,9 @@ _WORD_RUN_RE = re.compile(
     r"(?<![A-Za-z0-9_])((?:(?:\d{1,2}[.)]\s*)?['\"]?[A-Za-z]{3,8}['\"]?(?:[ \t,;]+(?:\d{1,2}[.)]\s*)?['\"]?[A-Za-z]{3,8}['\"]?){11,23}))(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-_MNEMONIC_CTX_RE = re.compile(
-    r"(?:mnemonic|seed_?phrase|bip-?39|recovery|wallet|seed|passphrase)",
-    re.IGNORECASE,
-)
-_NON_BIP39_STOPWORDS = frozenset({
-    "the", "and", "for", "with", "this", "from", "into", "are", "was", "were",
-    "has", "had", "not", "but", "your", "our", "its", "his", "her", "she",
-    "that", "have", "been", "they", "their", "which", "would", "could",
-})
-# Balanced A-Z English BIP-39 anchor set (verified BIP-39 wordlist entries across all 26 letters).
-_BIP39_ANCHOR_WORDS = frozenset({
-    "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse",
-    "access", "account", "achieve", "acid", "acoustic", "acquire", "across", "action", "actor", "actual",
-    "adapt", "address", "adjust", "admit", "adult", "advance", "advice", "aerobic", "affair", "afford",
-    "afraid", "again", "agent", "agree", "ahead", "airport", "aisle", "alarm", "album", "alcohol",
-    "alert", "alien", "allow", "almost", "alone", "alpha", "already", "alter", "always", "amateur",
-    "amazing", "among", "amount", "amused", "analyst", "anchor", "ancient", "anger", "angle", "animal",
-    "ankle", "announce", "annual", "another", "answer", "antenna", "antique", "anxiety", "apart", "apple",
-    "approve", "april", "arctic", "arena", "argue", "armor", "around", "arrange", "arrest", "arrive",
-    "arrow", "artist", "artwork", "aspect", "assault", "asset", "assist", "assume", "asthma", "athlete",
-    "atom", "attack", "attend", "auction", "audit", "august", "author", "autumn", "average", "avocado",
-    "avoid", "awake", "aware", "awesome", "awful", "awkward", "axis",
-    "baby", "bachelor", "bacon", "badge", "balance", "balcony", "bamboo", "banana", "banner", "barrel",
-    "basic", "basket", "battle", "beach", "beauty", "because", "become", "before", "begin", "behave",
-    "behind", "believe", "below", "bench", "benefit", "better", "between", "beyond", "bicycle", "blanket",
-    "cabin", "cable", "cactus", "camera", "camp", "canal", "cancel", "candy", "cannon", "canvas",
-    "canyon", "capable", "capital", "captain", "carbon", "cargo", "carpet", "carry", "casino", "castle",
-    "catalog", "catch", "category", "cattle", "caught", "cause", "caution", "ceiling", "celery", "cement",
-    "census", "century", "cereal", "certain", "chair", "chalk", "champion", "change", "chaos", "chapter",
-    "charge", "chase", "cheap", "check", "cheese", "cherry", "chest", "chicken", "chief", "child",
-    "chimney", "choice", "choose", "chronic", "chuckle", "chunk", "cigar", "cinnamon", "circle", "citizen",
-    "civil", "claim", "clap", "clarify", "claw", "clean", "clerk", "clever", "click", "client",
-    "cliff", "climb", "clinic", "clock", "close", "cloth", "cloud", "clown", "cluster", "coach",
-    "coconut", "coffee", "collect", "color", "column", "combine", "comfort", "comic", "common", "company",
-    "concert", "conduct", "confirm", "congress", "connect", "consider", "control", "convince", "cookie", "copper",
-    "coral", "corner", "correct", "cotton", "couch", "country", "couple", "course", "cousin", "cover",
-    "coyote", "crack", "cradle", "craft", "cram", "crane", "crash", "crater", "crawl", "crazy",
-    "cream", "credit", "creek", "cricket", "crime", "crisp", "critic", "cross", "crouch", "crowd",
-    "crucial", "cruel", "cruise", "crumble", "crunch", "crush", "crystal", "culture", "cupboard", "curious",
-    "current", "curtain", "curve", "cushion", "custom", "cycle",
-    "damage", "damp", "dance", "danger", "daring", "daughter", "dawn", "debate", "debris", "decade",
-    "december", "decide", "decline", "decorate", "decrease", "defense", "define", "degree", "delay", "deliver",
-    "demand", "denial", "dentist", "depart", "depend", "deposit", "depth", "deputy", "derive", "describe",
-    "desert", "design", "despair", "destroy", "detail", "detect", "develop", "device", "devote", "diagram",
-    "diamond", "diary", "diesel", "differ", "digital", "dignity", "dilemma", "dinner", "dinosaur", "direct",
-    "disagree", "discover", "disease", "dismiss", "display", "distance", "divert", "divide", "divorce", "dizzy",
-    "doctor", "document", "dolphin", "domain", "donate", "donkey", "donor", "double", "dragon", "drama",
-    "drastic", "dream", "dress", "drift", "drill", "drink", "drive", "during", "dynamic",
-    "eager", "eagle", "early", "earth", "easily", "echo", "ecology", "economy", "editor", "educate",
-    "effort", "either", "elbow", "elder", "electric", "elegant", "element", "elephant", "elevator", "elite",
-    "embark", "embody", "embrace", "emerge", "emotion", "employ", "empower", "empty", "enable", "enact",
-    "endorse", "enemy", "energy", "enforce", "engage", "engine", "enhance", "enjoy", "enlist", "enough",
-    "enrich", "enroll", "ensure", "enter", "entire", "entry", "envelope", "episode", "equal", "equip",
-    "erode", "erosion", "error", "erupt", "escape", "essay", "essence", "estate", "eternal", "ethics",
-    "evidence", "evolve", "exact", "example", "excess", "exchange", "excite", "exclude", "excuse", "execute",
-    "exercise", "exhaust", "exhibit", "exile", "exist", "exotic", "expand", "expect", "expire", "explain",
-    "expose", "express", "extend", "extra", "eyebrow",
-    "fabric", "faculty", "faith", "family", "famous", "fancy", "fantasy", "fashion", "father", "fatigue",
-    "fault", "favorite", "feature", "february", "federal", "female", "fence", "festival", "fetch", "fever",
-    "fiber", "fiction", "field", "figure", "filter", "final", "finger", "finish", "fiscal", "fitness",
-    "flame", "flash", "flavor", "flight", "float", "flock", "floor", "flower", "fluid", "flush",
-    "focus", "follow", "force", "forest", "forget", "fortune", "forum", "forward", "fossil", "foster",
-    "fragile", "frame", "frequent", "fresh", "friend", "fringe", "front", "frost", "frown", "frozen",
-    "fruit", "furnace", "fury", "future",
-    "gadget", "galaxy", "gallery", "garage", "garbage", "garden", "garlic", "garment", "gather", "gauge",
-    "general", "genius", "genre", "gentle", "genuine", "gesture", "ghost", "giant", "giggle", "ginger",
-    "giraffe", "glacier", "glance", "glimpse", "globe", "gloom", "glory", "glove", "goddess", "golden",
-    "goose", "gorilla", "gospel", "gossip", "govern", "grace", "grain", "grant", "grape", "grass",
-    "gravity", "great", "green", "grid", "grief", "grocery", "group", "grunt", "guard", "guess",
-    "guide", "guilt", "guitar",
-    "habit", "hammer", "hamster", "hand", "happy", "harbor", "hard", "harsh", "harvest", "hazard",
-    "health", "heart", "heavy", "hedgehog", "height", "hello", "helmet", "hidden", "history", "hobby",
-    "hockey", "hollow", "honey", "horizon", "horror", "horse", "hospital", "hotel", "hover", "human",
-    "humble", "humor", "hundred", "hungry", "hurdle", "hurry", "hybrid",
-    "ice", "icon", "idea", "identify", "idle", "ignore", "illegal", "illness", "image", "imitate",
-    "immense", "immune", "impact", "impose", "improve", "impulse", "inch", "include", "income", "increase",
-    "index", "indicate", "indoor", "industry", "infant", "inflict", "inform", "inhale", "inherit", "initial",
-    "inject", "injury", "inmate", "inner", "innocent", "input", "inquiry", "insane", "insect", "inside",
-    "inspire", "install", "intact", "interest", "invest", "invite", "involve", "iron", "island", "isolate",
-    "issue", "ivory",
-    "jacket", "jaguar", "jealous", "jeans", "jelly", "jewel", "join", "journey", "judge", "juice",
-    "jump", "jungle", "junior", "junk", "just", "kangaroo", "keen", "kernel", "kettle", "kidney",
-    "kingdom", "kiss", "kitchen", "kite", "kitten", "kiwi", "knee", "knife", "knock", "know",
-    "label", "labor", "ladder", "lady", "lamp", "language", "laptop", "large", "later", "latin",
-    "laugh", "laundry", "lava", "lawn", "lawsuit", "layer", "lazy", "leader", "leaf", "learn",
-    "leave", "lecture", "legal", "legend", "leisure", "lemon", "length", "lens", "leopard", "lesson",
-    "letter", "level", "liar", "liberty", "library", "license", "life", "lift", "light", "limit",
-    "link", "lion", "liquid", "list", "little", "live", "lizard", "load", "loan", "lobster",
-    "local", "lock", "logic", "lonely", "long", "loop", "lottery", "loud", "lounge", "love",
-    "loyal", "lucky", "luggage", "lumber", "lunar", "lunch", "luxury", "lyrics",
-    "machine", "magic", "magnet", "maid", "mail", "main", "major", "make", "mammal", "manage",
-    "mandate", "mango", "mansion", "manual", "maple", "marble", "march", "margin", "marine", "market",
-    "marriage", "mask", "mass", "master", "match", "material", "math", "matrix", "matter", "maximum",
-    "meadow", "mean", "measure", "meat", "mechanic", "medal", "media", "melody", "melt", "member",
-    "memory", "mention", "menu", "mercy", "merge", "merit", "merry", "mesh", "message", "metal",
-    "method", "middle", "midnight", "milk", "million", "mimic", "mind", "minimum", "minor", "minute",
-    "miracle", "mirror", "misery", "miss", "mistake", "mixed", "mixture", "mobile", "model", "modify",
-    "moment", "monitor", "monkey", "monster", "month", "moon", "moral", "more", "morning", "mosquito",
-    "mother", "motion", "motor", "mountain", "mouse", "move", "movie", "much", "muffin", "mule",
-    "multiply", "muscle", "museum", "mushroom", "music", "must", "mutual", "myself", "mystery", "myth",
-    "naive", "name", "napkin", "narrow", "nasty", "nation", "nature", "near", "neck", "need",
-    "negative", "neglect", "neither", "nephew", "nerve", "nest", "network", "neutral", "never", "news",
-    "next", "nice", "night", "noble", "noise", "nominee", "noodle", "normal", "north", "nose",
-    "notable", "note", "nothing", "notice", "novel", "nuclear", "number", "nurse",
-    "oak", "obey", "object", "oblige", "obscure", "observe", "obtain", "obvious", "occur", "ocean",
-    "october", "odor", "off", "offer", "office", "often", "oil", "okay", "olive", "olympic",
-    "omit", "once", "onion", "online", "only", "open", "opera", "opinion", "oppose", "option",
-    "orange", "orbit", "orchard", "order", "ordinary", "organ", "orient", "original", "orphan", "ostrich",
-    "other", "outdoor", "outer", "output", "outside", "oval", "oven", "over", "owner", "oxygen",
-    "oyster", "ozone",
-    "pact", "paddle", "page", "pair", "palace", "palm", "panda", "panel", "panic", "panther",
-    "paper", "parade", "parent", "park", "parrot", "party", "pass", "patch", "path", "patient",
-    "patrol", "pattern", "pause", "pave", "payment", "peace", "peanut", "pear", "peasant", "pelican",
-    "penalty", "pencil", "people", "pepper", "perfect", "permit", "person", "pet", "phone", "photo",
-    "phrase", "physical", "piano", "picnic", "picture", "piece", "pig", "pigeon", "pill", "pilot",
-    "pink", "pioneer", "pipe", "pistol", "pitch", "pizza", "place", "planet", "plastic", "plate",
-    "play", "please", "pledge", "pluck", "plug", "plunge", "poem", "poet", "point", "polar",
-    "pole", "police", "pond", "pony", "pool", "popular", "portion", "position", "possible", "post",
-    "potato", "pottery", "poverty", "powder", "power", "practice", "praise", "predict", "prefer", "prepare",
-    "present", "pretty", "prevent", "price", "pride", "primary", "print", "priority", "prison", "private",
-    "prize", "problem", "process", "produce", "profit", "program", "project", "promote", "proof", "property",
-    "prosper", "protect", "proud", "provide", "public", "pudding", "pull", "pulp", "pulse", "pumpkin",
-    "punch", "pupil", "puppy", "purchase", "purity", "purpose", "purse", "push", "puzzle", "pyramid",
-    "quality", "quantum", "quarter", "question", "quick", "quit", "quiz", "quote",
-    "rabbit", "raccoon", "race", "rack", "radar", "radio", "rail", "rain", "raise", "rally",
-    "ramp", "ranch", "random", "range", "rapid", "rare", "rate", "rather", "raven", "razor",
-    "ready", "real", "reason", "rebel", "rebuild", "recall", "receive", "recipe", "record", "recycle",
-    "reduce", "reflect", "reform", "refuse", "region", "regret", "regular", "reject", "relax", "release",
-    "relief", "rely", "remain", "remember", "remind", "remove", "render", "renew", "rent", "reopen",
-    "repair", "repeat", "replace", "report", "require", "rescue", "resemble", "resist", "resource", "response",
-    "result", "retire", "retreat", "return", "reunion", "reveal", "review", "reward", "rhythm", "ribbon",
-    "rice", "rich", "ride", "ridge", "rifle", "right", "rigid", "ring", "riot", "ripple",
-    "risk", "ritual", "rival", "river", "road", "roast", "robot", "robust", "rocket", "romance",
-    "roof", "rookie", "room", "rose", "rotate", "rough", "round", "route", "royal", "rubber",
-    "rude", "rug", "rule", "runway", "rural",
-    "sad", "saddle", "sadness", "safe", "sail", "salad", "salmon", "salon", "salt", "salute",
-    "same", "sample", "sand", "satisfy", "satoshi", "sauce", "sausage", "save", "scale", "scan",
-    "scare", "scatter", "scene", "scheme", "school", "science", "scissors", "scorpion", "scout", "scrap",
-    "screen", "script", "scrub", "sea", "search", "season", "seat", "second", "secret", "section",
-    "security", "seed", "seek", "segment", "select", "sell", "seminar", "senior", "sense", "sentence",
-    "series", "service", "session", "settle", "setup", "seven", "shadow", "shaft", "shallow", "share",
-    "shed", "shell", "sheriff", "shield", "shift", "shine", "ship", "shiver", "shock", "shoe",
-    "shoot", "shop", "short", "shoulder", "shove", "shrimp", "shrug", "shuffle", "shy", "sibling",
-    "sick", "side", "siege", "sight", "sign", "silent", "silk", "silly", "silver", "similar",
-    "simple", "since", "sing", "siren", "sister", "situate", "six", "size", "skate", "sketch",
-    "ski", "skill", "skin", "skirt", "skull", "slab", "slam", "sleep", "slender", "slice",
-    "slide", "slight", "slim", "slogan", "slot", "slow", "slush", "small", "smart", "smile",
-    "smoke", "smooth", "snack", "snake", "snap", "sniff", "snow", "soap", "soccer", "social",
-    "sock", "soda", "soft", "solar", "soldier", "solid", "solution", "solve", "someone", "song",
-    "soon", "sorry", "sort", "soul", "sound", "soup", "source", "south", "space", "spare",
-    "spatial", "spawn", "speak", "special", "speed", "spell", "spend", "sphere", "spice", "spider",
-    "spike", "spin", "spirit", "split", "spoil", "sponsor", "spoon", "sport", "spot", "spray",
-    "spread", "spring", "spy", "square", "squeeze", "squirrel", "stable", "stadium", "staff", "stage",
-    "stairs", "stamp", "stand", "start", "state", "stay", "steak", "steel", "stem", "step",
-    "stereo", "stick", "still", "sting", "stock", "stomach", "stone", "stool", "story", "stove",
-    "strategy", "street", "strike", "strong", "struggle", "student", "stuff", "stumble", "style", "subject",
-    "submit", "subway", "success", "such", "sudden", "suffer", "sugar", "suggest", "suit", "summer",
-    "sun", "sunny", "sunset", "super", "supply", "supreme", "sure", "surface", "surge", "surprise",
-    "surround", "survey", "suspect", "sustain", "swallow", "swamp", "swap", "swarm", "swear", "sweet",
-    "swift", "swim", "swing", "switch", "sword", "symbol", "symptom", "syrup", "system",
-    "table", "tackle", "tag", "tail", "talent", "talk", "tank", "tape", "target", "task",
-    "taste", "tattoo", "taxi", "teach", "team", "tell", "ten", "tenant", "tennis", "tent",
-    "term", "test", "text", "thank", "theme", "then", "theory", "there", "thing", "thought",
-    "thousand", "three", "thumb", "thunder", "ticket", "tide", "tiger", "tilt", "timber", "time",
-    "tiny", "tip", "tired", "tissue", "title", "toast", "tobacco", "today", "toddler", "toe",
-    "together", "toilet", "token", "tomato", "tomorrow", "tone", "tongue", "tonight", "tool", "tooth",
-    "top", "topic", "topple", "torch", "tornado", "tortoise", "toss", "total", "tourist", "toward",
-    "tower", "town", "toy", "track", "trade", "traffic", "tragic", "train", "transfer", "trap",
-    "trash", "travel", "tray", "treat", "tree", "trend", "trial", "tribe", "trick", "trigger",
-    "trim", "trip", "trophy", "trouble", "truck", "true", "truly", "trumpet", "trust", "truth",
-    "try", "tube", "tuition", "tumble", "tuna", "tunnel", "turkey", "turn", "turtle", "twelve",
-    "twenty", "twice", "twin", "twist", "two", "type", "typical",
-    "ugly", "umbrella", "unable", "unaware", "uncle", "uncover", "under", "undo", "unfair", "unfold",
-    "unhappy", "uniform", "unique", "unit", "universe", "unknown", "unlock", "until", "unusual", "unveil",
-    "update", "upgrade", "uphold", "upon", "upper", "upset", "urban", "urge", "usage", "use",
-    "used", "useful", "useless", "usual", "utility",
-    "vacant", "vacuum", "vague", "valid", "valley", "valve", "van", "vanish", "vapor", "various",
-    "vast", "vault", "vehicle", "velvet", "vendor", "venture", "venue", "verb", "verify", "version",
-    "very", "vessel", "veteran", "viable", "vibrant", "vicious", "victory", "video", "view", "village",
-    "vintage", "violin", "virtual", "virus", "visa", "visit", "visual", "vital", "vivid", "vocal",
-    "voice", "void", "volcano", "volume", "vote", "voyage",
-    "wage", "wagon", "wait", "walk", "wall", "walnut", "want", "warfare", "warm", "warrior",
-    "wash", "wasp", "waste", "water", "wave", "way", "wealth", "weapon", "wear", "weasel",
-    "weather", "web", "wedding", "weekend", "weird", "welcome", "west", "wet", "whale", "what",
-    "wheat", "wheel", "when", "where", "whip", "whisper", "wide", "width", "wife", "wild",
-    "will", "win", "window", "wine", "wing", "wink", "winner", "winter", "wire", "wisdom",
-    "wise", "wish", "witness", "wolf", "woman", "wonder", "wood", "wool", "word", "work",
-    "world", "worry", "worth", "wrap", "wreck", "wrestle", "wrist", "write", "wrong",
-    "yard", "year", "yellow", "you", "young", "youth",
-    "zebra", "zero", "zone", "zoo",
-})
+# BIP-39 detection (D6) uses the full official English wordlist plus checksum validation, see
+# `_bip39_english.py` and `_bip39_verdict`. The former hand-picked "anchor" subset (which contained
+# 9 words that are not in BIP-39, e.g. "cookie", "kernel", "thousand") has been removed.
 
 _STATEFUL_HASHSIG_RE = re.compile(r"\b(?:lms|hss|xmss|xmssmt)\b", re.IGNORECASE)
 _HSM_GUARD_RE = re.compile(
@@ -712,7 +553,7 @@ def audit_pem_chain(pem_path: Union[Path, str]) -> Dict[str, object]:
                 AuditFinding(
                     rule_id="nist-ir8547-classical-stopgap",
                     severity="INFO",
-                    standard="NIST IR 8547 (Oct 27, 2026) / CNSA 2.0",
+                    standard="NIST IR 8547 ipd (initial public draft, Nov 2024): 112-bit deprecated after 2030, RSA/ECC disallowed after 2035 / CNSA 2.0",
                     location=loc,
                     summary=f"Certificate key ({cert.curve_or_bits}) is acceptable as an interim stopgap only (deprecated >2030, disallowed >2035).",
                     remediation="Stand up parallel ML-DSA-87 / CNSA 2.0 PKI roots per NSA PP-26-4956 Action 3.",
@@ -903,6 +744,297 @@ def _detect_binary_key_container(head: bytes, ext: str = "") -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Content sniffing, decoding layers and PKCS#12 SafeBag inspection (D5/D6)
+# ---------------------------------------------------------------------------
+_PKCS7_DATA_OID = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01"
+_PKCS7_ENCRYPTED_DATA_OID = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x06"
+_PKCS7_ENVELOPED_DATA_OID = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x03"
+_PKCS12_BAG_OID_PREFIX = b"\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01"
+_PKCS12_BAG_NAMES = {1: "keyBag", 2: "pkcs8ShroudedKeyBag", 3: "certBag", 4: "crlBag", 5: "secretBag", 6: "safeContentsBag"}
+_MAX_PKCS12_PARSE_BYTES = 1024 * 1024
+_MAX_DER_JUNK_PREFIX = 16
+_MAX_DER_TRAILING_SLACK = 64
+
+
+def _ber_tlv(data: bytes, pos: int, end: int, depth: int = 0) -> Optional[Tuple[int, int, int, int]]:
+    """Parse one BER/DER TLV in ``data[pos:end]``.
+
+    Returns ``(tag, content_start, content_end, next_pos)``. Indefinite lengths (BER, used by some
+    PKCS#12 producers) are resolved by walking the children up to the end-of-contents octets.
+    """
+    if depth > 32 or pos + 2 > end:
+        return None
+    tag = data[pos]
+    if tag & 0x1F == 0x1F:
+        return None  # high-tag-number form is never used by the structures inspected here
+    lb = data[pos + 1]
+    hdr = pos + 2
+    if lb == 0x80:
+        if not tag & 0x20:
+            return None
+        cur = hdr
+        while True:
+            if cur + 2 > end:
+                return None
+            if data[cur] == 0 and data[cur + 1] == 0:
+                return tag, hdr, cur, cur + 2
+            child = _ber_tlv(data, cur, end, depth + 1)
+            if child is None:
+                return None
+            cur = child[3]
+    if lb < 0x80:
+        clen = lb
+    else:
+        nlen = lb & 0x7F
+        if nlen > 4 or hdr + nlen > end:
+            return None
+        clen = int.from_bytes(data[hdr : hdr + nlen], "big")
+        hdr += nlen
+    if hdr + clen > end:
+        return None
+    return tag, hdr, hdr + clen, hdr + clen
+
+
+def _ber_children(data: bytes, start: int, end: int) -> Optional[List[Tuple[int, int, int]]]:
+    out: List[Tuple[int, int, int]] = []
+    pos = start
+    while pos < end:
+        if pos + 2 <= end and data[pos] == 0 and data[pos + 1] == 0:
+            break  # end-of-contents of an enclosing indefinite-length value
+        tlv = _ber_tlv(data, pos, end)
+        if tlv is None:
+            return None
+        out.append((tlv[0], tlv[1], tlv[2]))
+        pos = tlv[3]
+        if len(out) > 4096:
+            return None
+    return out
+
+
+def _ber_octets(data: bytes, tag: int, start: int, end: int, depth: int = 0) -> Optional[bytes]:
+    """Return the value of an OCTET STRING (primitive 0x04 or BER-constructed 0x24)."""
+    if tag == 0x04:
+        return data[start:end]
+    if tag == 0x24 and depth < 8:
+        kids = _ber_children(data, start, end)
+        if kids is None:
+            return None
+        parts = []
+        for ktag, ks, ke in kids:
+            part = _ber_octets(data, ktag, ks, ke, depth + 1)
+            if part is None:
+                return None
+            parts.append(part)
+        return b"".join(parts)
+    return None
+
+
+def _pkcs12_scan_safe_contents(buf: bytes, summary: Dict[str, int], depth: int = 0) -> bool:
+    """Count SafeBag types in a SafeContents (SEQUENCE OF SafeBag). Returns False if unparseable."""
+    outer = _ber_tlv(buf, 0, len(buf))
+    if outer is None or outer[0] != 0x30 or depth > 4:
+        return False
+    bags = _ber_children(buf, outer[1], outer[2])
+    if bags is None:
+        return False
+    for btag, bs, be in bags:
+        if btag != 0x30:
+            return False
+        fields = _ber_children(buf, bs, be)
+        if not fields or fields[0][0] != 0x06:
+            return False
+        oid = buf[fields[0][1] : fields[0][2]]
+        if len(oid) == len(_PKCS12_BAG_OID_PREFIX) + 1 and oid.startswith(_PKCS12_BAG_OID_PREFIX):
+            name = _PKCS12_BAG_NAMES.get(oid[-1], "unknownBag")
+        else:
+            name = "unknownBag"
+        summary[name] = summary.get(name, 0) + 1
+        if name == "safeContentsBag" and len(fields) >= 2 and fields[1][0] == 0xA0:
+            nested = buf[fields[1][1] : fields[1][2]]
+            if not _pkcs12_scan_safe_contents(nested, summary, depth + 1):
+                return False
+    return True
+
+
+def _pkcs12_bag_summary(data: bytes) -> Optional[Dict[str, int]]:
+    """Walk a PKCS#12 PFX (RFC 7292) and count SafeBag types without any password.
+
+    ``encryptedData``/``envelopedData`` ContentInfos are counted as ``opaqueContentInfo``: their bag
+    types cannot be seen without the password. Returns None if the structure cannot be parsed.
+    """
+    outer = _ber_tlv(data, 0, len(data))
+    if outer is None or outer[0] != 0x30:
+        return None
+    pfx = _ber_children(data, outer[1], outer[2])
+    if not pfx or len(pfx) < 2 or pfx[0][0] != 0x02 or pfx[1][0] != 0x30:
+        return None
+    ci = _ber_children(data, pfx[1][1], pfx[1][2])
+    if not ci or len(ci) < 2 or ci[0][0] != 0x06 or data[ci[0][1] : ci[0][2]] != _PKCS7_DATA_OID or ci[1][0] != 0xA0:
+        return None  # signedData-protected PFX (public-key integrity mode) is reported as unparsed
+    explicit = _ber_children(data, ci[1][1], ci[1][2])
+    if not explicit:
+        return None
+    auth_safe = _ber_octets(data, explicit[0][0], explicit[0][1], explicit[0][2])
+    if auth_safe is None:
+        return None
+    seq = _ber_tlv(auth_safe, 0, len(auth_safe))
+    if seq is None or seq[0] != 0x30:
+        return None
+    infos = _ber_children(auth_safe, seq[1], seq[2])
+    if infos is None:
+        return None
+    summary: Dict[str, int] = {}
+    for itag, ist, ien in infos:
+        if itag != 0x30:
+            return None
+        parts = _ber_children(auth_safe, ist, ien)
+        if not parts or parts[0][0] != 0x06:
+            return None
+        oid = auth_safe[parts[0][1] : parts[0][2]]
+        if oid == _PKCS7_DATA_OID:
+            if len(parts) < 2 or parts[1][0] != 0xA0:
+                return None
+            inner = _ber_children(auth_safe, parts[1][1], parts[1][2])
+            if not inner:
+                return None
+            safe_contents = _ber_octets(auth_safe, inner[0][0], inner[0][1], inner[0][2])
+            if safe_contents is None or not _pkcs12_scan_safe_contents(safe_contents, summary):
+                return None
+        elif oid in (_PKCS7_ENCRYPTED_DATA_OID, _PKCS7_ENVELOPED_DATA_OID):
+            summary["opaqueContentInfo"] = summary.get("opaqueContentInfo", 0) + 1
+        else:
+            summary["unknownContentInfo"] = summary.get("unknownContentInfo", 0) + 1
+    return summary
+
+
+def _find_der_key_container(data: bytes, ext: str = "", total_len: Optional[int] = None) -> Optional[Tuple[str, int]]:
+    """Structural private-key container check at offset 0, then at up to 16 leading junk bytes.
+
+    A match at a non-zero offset additionally requires the outer DER length to end within
+    64 bytes of the end of the file, so random 0x30 bytes inside other binaries do not match.
+    Returns ``(kind, offset)``.
+    """
+    kind = _detect_binary_key_container(data[:_MAX_BINARY_INSPECT_BYTES], ext)
+    if kind is not None:
+        return kind, 0
+    limit = min(_MAX_DER_JUNK_PREFIX, len(data) - 4)
+    flen = total_len if total_len is not None else len(data)
+    for off in range(1, max(1, limit + 1)):
+        if data[off] != 0x30:
+            continue
+        hdr = _asn1_read_tlv_header(data, off)
+        if hdr is None or hdr[2] is None:
+            continue
+        der_end = hdr[1] + hdr[2]
+        if der_end > flen or flen - der_end > _MAX_DER_TRAILING_SLACK:
+            continue
+        kind = _detect_binary_key_container(data[off : off + _MAX_BINARY_INSPECT_BYTES], ext)
+        if kind is not None:
+            return kind, off
+    return None
+
+
+def _sniff_text(data: bytes) -> Tuple[Optional[str], str]:
+    """Decode ``data`` as text by content (BOM, BOM-less UTF-16 heuristic, UTF-8); None if binary."""
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        enc = "utf-16-le" if data[0] == 0xFF else "utf-16-be"
+        body = data[2:]
+        return body[: len(body) - (len(body) % 2)].decode(enc, errors="ignore"), enc
+    sample = data[:_MAX_BINARY_INSPECT_BYTES]
+    if len(sample) >= 16 and b"\x00" in sample:
+        half = len(sample) // 2
+        even_zero = sample[0::2].count(0)
+        odd_zero = sample[1::2].count(0)
+        if odd_zero >= 0.6 * half and even_zero <= 0.05 * half:
+            return data[: len(data) - (len(data) % 2)].decode("utf-16-le", errors="ignore"), "utf-16-le"
+        if even_zero >= 0.6 * half and odd_zero <= 0.05 * half:
+            return data[: len(data) - (len(data) % 2)].decode("utf-16-be", errors="ignore"), "utf-16-be"
+    if b"\x00" in sample:
+        return None, "binary"
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data.decode("utf-8", errors="ignore"), "utf-8"
+
+
+def _gunzip_bounded(data: bytes, limit: int) -> Optional[bytes]:
+    """Decompress a gzip stream, returning at most ``limit`` bytes (zip-bomb safe)."""
+    try:
+        dec = zlib.decompressobj(wbits=31)
+        out = dec.decompress(data, limit)
+    except zlib.error:
+        return None
+    return out or None
+
+
+_HEX_DER_RE = re.compile(r"(?<![0-9A-Fa-f])(30[0-9A-Fa-f]{70,})(?![0-9A-Fa-f])")
+_BASE32_RE = re.compile(r"(?<![A-Za-z2-7])([A-Z2-7]{56,}={0,6})(?![A-Za-z2-7=])")
+_PUTTY_HEADER_RE = re.compile(r"^PuTTY-User-Key-File-[1-3]:\s*\S+", re.MULTILINE)
+_PUTTY_PRIVATE_RE = re.compile(r"^Private-Lines:\s*\d+", re.MULTILINE)
+_JWK_PRIVATE_MEMBER_RE = re.compile(r'"(d|k|p|q|dp|dq|qi)"\s*:\s*"([A-Za-z0-9_-]{16,})"')
+_JWK_KTY_RE = re.compile(r'"kty"\s*:\s*"(EC|OKP|RSA|oct|AKP)"')
+_MNEMONIC_FIELD_RE = re.compile(
+    r"(?:mnemonic|seed[_ -]?(?:phrase|words)|recovery[_ -]?(?:phrase|words|seed)|secret[_ -]?(?:phrase|recovery)|bip[-_ ]?39|wallet[_ -]?(?:seed|mnemonic|words|phrase|data|backup)|\bseed\b)",
+    re.IGNORECASE,
+)
+_NONSECRET_SEED_CTX_RE = re.compile(
+    r"(?:random|rng|prng|np|numpy|torch|tf|jax|test|shuffle|faker|hypothesis|fuzz|hash|salt)[_ -]?seed|seed[_ -]?(?:value|num|number|int)",
+    re.IGNORECASE,
+)
+
+
+def _decode_hex_der_private_key(hex_blob: str) -> Optional[str]:
+    """Decode a hex string and check it structurally for a DER private-key container."""
+    sample = hex_blob[: 2 * _MAX_BINARY_INSPECT_BYTES]
+    if len(sample) % 2:
+        sample = sample[:-1]
+    try:
+        raw = bytes.fromhex(sample)
+    except ValueError:
+        return None
+    return _detect_binary_key_container(raw, ".der")
+
+
+def _decode_base32_private_key(b32_blob: str) -> Optional[str]:
+    """Decode an RFC 4648 Base32 token and check it for a PEM or DER private-key container."""
+    clean = b32_blob.rstrip("=")
+    clean = clean[: (min(len(clean), 1024) // 8) * 8]
+    if len(clean) < 56:
+        return None
+    try:
+        raw = base64.b32decode(clean)
+    except (ValueError, base64.binascii.Error):
+        return None
+    if b"-----BEGIN " in raw:
+        return "Base32-encoded PEM private key" if b"PRIVATE KEY" in raw else None
+    kind = _detect_binary_key_container(raw, ".der")
+    return f"Base32-encoded {kind}" if kind else None
+
+
+def _bip39_verdict(words: List[str], has_field_ctx: bool) -> Optional[str]:
+    """Decide whether a 12-24 word run is a BIP-39 mnemonic.
+
+    - Without a secret-named field: every word must be in the official 2048-word list AND the
+      BIP-39 checksum must be valid (false-positive rate for random wordlist-only runs: 2^-(n/3)).
+    - In a mnemonic/seed-phrase-named field: at most one word may be outside the list and the
+      checksum is reported but not required (one wrong word is brute-forced in 2048*n tries).
+    """
+    if len(words) not in (12, 15, 18, 21, 24):
+        return None
+    in_list = sum(1 for w in words if w in BIP39_INDEX)
+    checksum_ok = in_list == len(words) and bip39_checksum_valid(words)
+    if checksum_ok:
+        return "valid BIP-39 checksum"
+    if has_field_ctx and in_list >= len(words) - 1:
+        return f"{in_list}/{len(words)} official BIP-39 words in a seed-phrase field, checksum invalid"
+    return None
+
+
+def _mask_secret_token(token: str) -> str:
+    """Fully mask a secret: no leading or trailing characters are kept, only its length."""
+    return f"[REDACTED:{len(token)} chars]"
+
+
 def _is_scannable_file(path: Path) -> bool:
     name = path.name
     return (
@@ -991,7 +1123,7 @@ def _iter_line_chunks(line: str) -> List[str]:
     return chunks
 
 
-def _decode_headerless_b64_private_key(b64_blob: str) -> Optional[str]:
+def _decode_headerless_b64_private_key(b64_blob: str, _depth: int = 0) -> Optional[str]:
     """Verify if a headerless standard/URL-safe Base64 blob decodes to a PEM or ASN.1 private-key container."""
     clean = re.sub(r"\s+", "", b64_blob).replace("-", "+").replace("_", "/")
     if len(clean) < 36:
@@ -1008,13 +1140,16 @@ def _decode_headerless_b64_private_key(b64_blob: str) -> Optional[str]:
         if b"PRIVATE KEY" in decoded:
             return "Headerless Base64-encoded PEM private key"
         return None
-    return _detect_binary_key_container(decoded, ".der")
-
-
-def _mask_secret_token(token: str) -> str:
-    if len(token) <= 16:
-        return f"{token[:6]}...[REDACTED:{len(token)}]"
-    return f"{token[:12]}...[REDACTED:{len(token)}]"
+    kind = _detect_binary_key_container(decoded, ".der")
+    if kind is None and _depth == 0 and re.fullmatch(rb"[A-Za-z0-9+/_=-]{36,}", decoded[:192]):
+        # Double Base64 (an encoded blob encoded again): decode one more layer from the full token.
+        try:
+            inner = base64.b64decode(clean + ("=" * ((-len(clean)) % 4)), validate=False)[:384]
+        except Exception:
+            return None
+        inner_kind = _decode_headerless_b64_private_key(inner.decode("ascii", errors="ignore"), _depth=1)
+        return f"double-Base64 {inner_kind}" if inner_kind else None
+    return kind
 
 
 def _validate_live_host_port(host: str, port: int, timeout: float) -> Tuple[str, Optional[str]]:
@@ -1218,6 +1353,13 @@ _KAFKA_NO_CLIENT_AUTH_RE = re.compile(
     re.IGNORECASE,
 )
 # REX-006: Top OSS Web / Runtime / Data-Tier TLS 1.3 & Verification checks (PHP, MySQL/MariaDB, MongoDB, RabbitMQ, Node.js, Python)
+# E-6: JDK security-property deny-lists (java.security / -Djava.security.properties files) NAME the algorithms they
+# forbid, e.g. `jdk.tls.disabledAlgorithms=SSLv3, TLSv1, ... \` with backslash continuations; never report them.
+_JDK_DENYLIST_RE = re.compile(
+    r"^\s*jdk\.(?:tls|certpath|jar|xml\.dsig\.secureValidationPolicy|security\.legacyAlgorithms|tls\.legacyAlgorithms)"
+    r"(?:\.disabledAlgorithms)?\s*[=:]",
+    re.IGNORECASE,
+)
 _MONGO_DISABLED_PROTOS_RE = re.compile(
     r"^\s*(?:net\.(?:tls|ssl)\.)?disabledProtocols\s*[:=]\s*['\"]?(?:TLS1_[012](?:\s*,\s*TLS1_[012])*|TLSv1\.[012](?:\s*,\s*TLSv1\.[012])*|none)['\"]?\s*$",
     re.IGNORECASE,
@@ -1887,6 +2029,48 @@ def iter_yaml_key_path_events(active_lines: Sequence[Tuple[int, str]]) -> List[T
                     while stack and stack[-1][0] >= f_ind:
                         stack.pop()
             continue
+        # Handle root-level YAML flow-maps (`{k: v}` or multiline `{\n  k: v\n}`) (RT-B54-L2-C5)
+        if not stack and not flow_stack and stripped.startswith("{"):
+            rc_delta = _brace_delta_unquoted(stripped)
+            if rc_delta == 0 and stripped.endswith("}"):
+                _emit_flow_map(lineno, (), stripped, 0)
+                continue
+            if rc_delta > 0:
+                flow_stack.append((-1, ()))
+                rem_root = stripped[1:].strip()
+                if rem_root:
+                    for r_elem in _split_top_level_commas(rem_root):
+                        r_s = r_elem.strip().rstrip(",").strip()
+                        if not r_s:
+                            continue
+                        if _brace_delta_unquoted(r_s) > 0:
+                            m_rkv = _YAML_KEY_VAL_RE.match(r_s)
+                            if m_rkv:
+                                rk_raw = m_rkv.group(3) if m_rkv.group(3) is not None else m_rkv.group(4)
+                                rk_segs = tuple(s.strip().lower() for s in rk_raw.split(".") if s.strip())
+                                rv = m_rkv.group(5).strip()
+                                if rk_segs and rv.startswith("{"):
+                                    stack.append((0, rk_segs))
+                                    flow_stack.append((0, rk_segs))
+                                    rem_in = rv[1:].strip().rstrip(",").strip()
+                                    if rem_in:
+                                        _emit_flow_map(lineno, _cur_path(), "{" + rem_in + "}", 0)
+                                    continue
+                        _emit_flow_map(lineno, _cur_path(), "{" + r_s + "}", 0)
+                continue
+        # Handle multi-pair single lines inside multiline flow-maps (`a: 1, b: 2 }` or `"k1": v1, "k2": v2,`)
+        if flow_stack and not stripped.startswith("-"):
+            s_clean_fm, n_cl_fm = _strip_flow_trailing_punct(stripped)
+            if (
+                s_clean_fm
+                and _brace_delta_unquoted(s_clean_fm) == 0
+                and _bracket_delta_unquoted(s_clean_fm) == 0
+            ):
+                fm_parts = [p.strip() for p in _split_top_level_commas(s_clean_fm) if p.strip()]
+                if len(fm_parts) > 1:
+                    _emit_flow_map(lineno, _cur_path(), "{" + s_clean_fm + "}", 0)
+                    _pop_flow_frames(n_cl_fm)
+                    continue
         m_list = _YAML_LIST_ITEM_RE.match(act)
         if m_list:
             ind = len(m_list.group(1).expandtabs(2))
@@ -2213,6 +2397,540 @@ def _extract_yaml_list_of_maps(
     return items_out
 
 
+class _ScanContext:
+    """Per-run compiled rules and accumulated results for `audit_config_directory`."""
+
+    def __init__(self) -> None:
+        self.findings: List[AuditFinding] = []
+        self.rfc10024_hybrid_found = False
+        self.compiled_rules = [
+            (rule_id, sev, std, re.compile(pattern, re.IGNORECASE), summary, remediation)
+            for rule_id, sev, std, pattern, summary, remediation in tuple(CONFIG_AUDIT_RULES) + tuple(EXTRA_SECRET_RULES)
+        ]
+        self.rfc10024_re = re.compile(r"\b(?:X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024)\b", re.IGNORECASE)
+        # AWS CloudFront OriginSslProtocols API enum caps at "TLSv1.2" (CloudFront auto-negotiates TLS 1.3 with TLS 1.3 origins).
+        self.cf_origin_tls12_only_re = re.compile(
+            r"^\s*origin_ssl_protocols\s*=\s*\[\s*['\"]TLSv1\.2['\"]\s*,?\s*\]\s*$",
+            re.IGNORECASE,
+        )
+
+    def add(self, **kw: Any) -> None:
+        self.findings.append(AuditFinding(**kw))
+
+
+def _container_finding(ctx: _ScanContext, rel: Path, data: bytes, ext: str, total_len: int, layer: str) -> bool:
+    """Report a binary private-key container (with PKCS#12 SafeBag typing). True if the blob was a container."""
+    found = _find_der_key_container(data, ext, total_len)
+    if found is None:
+        return False
+    kind, offset = found
+    where = f" at byte offset {offset}" if offset else ""
+    if kind.startswith("ASN.1 PKCS#12"):
+        bags = _pkcs12_bag_summary(data[offset : offset + _MAX_PKCS12_PARSE_BYTES])
+        if bags is not None:
+            key_bags = bags.get("keyBag", 0) + bags.get("pkcs8ShroudedKeyBag", 0)
+            secret_bags = bags.get("secretBag", 0)
+            opaque = bags.get("opaqueContentInfo", 0) + bags.get("unknownContentInfo", 0) + bags.get("unknownBag", 0)
+            bag_txt = ", ".join(f"{k}={v}" for k, v in sorted(bags.items()))
+            if key_bags or secret_bags:
+                ctx.add(
+                    rule_id="sec-binary-private-key-container",
+                    severity="CRITICAL",
+                    standard="OWASP / PKCS#12 (RFC 7292) Key Hygiene",
+                    location=f"{rel}:1",
+                    summary=f"PKCS#12 store with {key_bags} private-key bag(s) and {secret_bags} secret bag(s){layer}{where} ({bag_txt}).",
+                    remediation="Remove the PKCS#12 key store from the repository, rotate the keys, and store them in KMS/HSM.",
+                    matched_token="ASN.1 PKCS#12 (PFX) container with key bags",
+                )
+            elif opaque:
+                ctx.add(
+                    rule_id="sec-pkcs12-opaque-contents",
+                    severity="HIGH",
+                    standard="OWASP / PKCS#12 (RFC 7292) Key Hygiene",
+                    location=f"{rel}:1",
+                    summary=f"PKCS#12 store with password-encrypted contents whose bag types cannot be inspected{layer}{where} ({bag_txt}); no private-key bag is visible.",
+                    remediation="Confirm it is a certificates-only trust store (e.g. `openssl pkcs12 -info -nokeys`); if it holds keys, remove it and rotate them.",
+                    matched_token="ASN.1 PKCS#12 (PFX) container, encrypted contents",
+                )
+            else:
+                ctx.add(
+                    rule_id="pki-pkcs12-certificates-only",
+                    severity="INFO",
+                    standard="PKCS#12 (RFC 7292) Inventory",
+                    location=f"{rel}:1",
+                    summary=f"PKCS#12 trust store containing certificates only{layer}{where} ({bag_txt}); no private key.",
+                    remediation="No secret exposure. Review the trusted certificates with the PEM chain auditor if needed.",
+                    matched_token="ASN.1 PKCS#12 (PFX) certificates only",
+                )
+            return True
+        kind = "ASN.1 PKCS#12 (PFX) container (SafeBags not parseable; treated as holding keys)"
+    ctx.add(
+        rule_id="sec-binary-private-key-container",
+        severity="CRITICAL",
+        standard="OWASP / PKCS#8 / PKCS#12 / JKS Key Hygiene",
+        location=f"{rel}:1",
+        summary=f"Binary private-key container ({kind}){layer}{where} committed in workspace.",
+        remediation="Remove binary keystore/private-key container from repository, rotate keys, and store in KMS/HSM.",
+        matched_token=kind,
+    )
+    return True
+
+
+def _scan_text_content(
+    ctx: _ScanContext,
+    text: str,
+    rel: Path,
+    *,
+    line_base: int,
+    inventory_rules: bool,
+    is_sol: bool,
+    layer: str,
+) -> List[Tuple[int, str]]:
+    """Run the line-oriented secret rules (and, when in scope, inventory rules) over decoded text.
+
+    Returns the active (comment-stripped) lines for the file-level contextual checks.
+    """
+    findings_add = ctx.add
+    all_lines = text.splitlines()
+    public_pem_body_lines = _find_closed_public_pem_body_lines(all_lines)
+    active_lines: List[Tuple[int, str]] = []
+
+    def _loc(lineno: int) -> str:
+        return f"{rel}:{line_base + lineno}"
+
+    b64_run_start = 0
+    b64_run_buf: List[str] = []
+    word_arr_start = 0
+    word_arr_buf: List[str] = []
+    word_arr_ctx = ""
+
+    def _flush_b64_run() -> None:
+        nonlocal b64_run_start, b64_run_buf
+        if len(b64_run_buf) >= 2:
+            joined = "".join(b64_run_buf)
+            if len(joined) >= 56:
+                kind = _decode_headerless_b64_private_key(joined)
+                if kind is not None and _shannon_entropy(joined[:128]) >= 3.5:
+                    findings_add(
+                        rule_id="sec-headerless-base64-key",
+                        severity="CRITICAL",
+                        standard="OWASP / PKCS#8 / SEC1 Secret Hygiene (Scenario #7)",
+                        location=_loc(b64_run_start),
+                        summary=f"Multiline headerless Base64 private key blob ({kind}){layer} detected.",
+                        remediation="Remove encoded private key from source/config, rotate immediately, and inject via KMS/vault.",
+                        matched_token=_mask_secret_token(joined),
+                    )
+        b64_run_start = 0
+        b64_run_buf = []
+
+    def _flush_word_arr() -> None:
+        nonlocal word_arr_start, word_arr_buf, word_arr_ctx
+        verdict = _bip39_verdict(word_arr_buf, bool(_MNEMONIC_FIELD_RE.search(word_arr_ctx)))
+        if verdict is not None:
+            findings_add(
+                rule_id="sec-bip39-mnemonic-seed",
+                severity="CRITICAL",
+                standard="BIP-39 / Custody Secret Hygiene (Scenario #7)",
+                location=_loc(word_arr_start),
+                summary=f"Multiline {len(word_arr_buf)}-word BIP-39 mnemonic seed array detected ({verdict}){layer}.",
+                remediation="Purge mnemonic seed from repository/history immediately and sweep funds to fresh hardware/HSM-backed custody.",
+                matched_token=f"[REDACTED BIP-39 mnemonic: {len(word_arr_buf)} words]",
+            )
+        word_arr_start = 0
+        word_arr_buf = []
+        word_arr_ctx = ""
+
+    prev_line_ctx = ""
+    for lineno, line in enumerate(all_lines, start=1):
+        if lineno in public_pem_body_lines:
+            _flush_b64_run()
+            _flush_word_arr()
+            prev_line_ctx = ""
+            continue
+
+        stripped_line = line.strip()
+        if _PURE_B64_LINE_RE.match(stripped_line) and len(b64_run_buf) < 128:
+            if not b64_run_buf:
+                b64_run_start = lineno
+            b64_run_buf.append(stripped_line)
+        else:
+            _flush_b64_run()
+
+        wm = _QUOTED_SINGLE_WORD_LINE_RE.match(line)
+        if wm and len(word_arr_buf) < 24:
+            if not word_arr_buf:
+                word_arr_start = lineno
+                word_arr_ctx = prev_line_ctx
+            word_arr_buf.append(wm.group(1).lower())
+        else:
+            _flush_word_arr()
+            prev_line_ctx = stripped_line[:160]
+
+        active = _strip_line_comment(line)
+        if inventory_rules and active and active.strip():
+            active_lines.append((lineno, active))
+        # H1 fix: Only count RFC 10024 hybrid when present in non-comment active directives!
+        if inventory_rules and active and ctx.rfc10024_re.search(active):
+            ctx.rfc10024_hybrid_found = True
+
+        seen_rule_tokens: set = set()
+
+        def _emit_rule(rule_id: str, sev: str, std: str, rx: Any, summary: str, remediation: str, chunk: str) -> None:
+            for m in rx.finditer(chunk):
+                dedup = (rule_id, m.group(0))
+                if dedup in seen_rule_tokens:
+                    continue
+                seen_rule_tokens.add(dedup)
+                findings_add(
+                    rule_id=rule_id,
+                    severity=sev,
+                    standard=std,
+                    location=_loc(lineno),
+                    summary=summary + (layer if rule_id.startswith("sec-") else ""),
+                    remediation=remediation,
+                    matched_token=m.group(0),
+                )
+
+        # Inventory rules: active (comment-stripped) text only, and only for code/config files.
+        if inventory_rules and active and not is_sol:
+            for active_chunk in _iter_line_chunks(active):
+                for rule_id, sev, std, rx, summary, remediation in ctx.compiled_rules:
+                    if rule_id.startswith("sec-"):
+                        continue
+                    if rule_id == "tls-legacy-protocol" and ctx.cf_origin_tls12_only_re.match(active_chunk):
+                        continue
+                    _emit_rule(rule_id, sev, std, rx, summary, remediation, active_chunk)
+
+        for chunk in _iter_line_chunks(line):
+            # Secret header rules run on the full line (keys inside comments are still leaked keys).
+            for rule_id, sev, std, rx, summary, remediation in ctx.compiled_rules:
+                if rule_id.startswith("sec-") or (is_sol and inventory_rules):
+                    _emit_rule(rule_id, sev, std, rx, summary, remediation, chunk)
+
+            # Scenario #7: Raw hex private keys (64/96/128 hex chars in local secret context, entropy >= 3.2)
+            for m in _RAW_HEX_KEY_RE.finditer(chunk):
+                hex_digits = m.group(1)
+                if _shannon_entropy(hex_digits) < 3.2:
+                    continue
+                left_ctx, right_ctx = _local_field_context(chunk, m.start(), m.end())
+                local_ctx = left_ctx + " " + right_ctx
+                is_explicit_priv = bool(_EXPLICIT_SECRET_KEY_RE.search(left_ctx))
+                # D6: `RANDOM_SEED = "<sha256 hex>"`, `rng_seed`, `test_seed`... are not secrets.
+                secret_ctx = _NONSECRET_SEED_CTX_RE.sub(" ", local_ctx)
+                if is_explicit_priv or (_HEX_SECRET_CTX_RE.search(secret_ctx) and not _PUBLIC_DIGEST_CTX_RE.search(local_ctx)):
+                    dedup = ("sec-raw-hex-private-key", hex_digits[:16])
+                    if dedup in seen_rule_tokens:
+                        continue
+                    seen_rule_tokens.add(dedup)
+                    findings_add(
+                        rule_id="sec-raw-hex-private-key",
+                        severity="CRITICAL",
+                        standard="OWASP / Secret Hygiene (Scenario #7)",
+                        location=_loc(lineno),
+                        summary=f"High-entropy raw hex private key or secret material detected{layer}.",
+                        remediation="Remove raw hex key from source/config, rotate immediately, and load via KMS/HSM or ZeroizingSecretBuf.",
+                        matched_token=_mask_secret_token(m.group(0)),
+                    )
+
+            # D5: hex-encoded DER private-key containers (e.g. `bytes.fromhex("3081...")`).
+            if "30" in chunk:
+                for m in _HEX_DER_RE.finditer(chunk):
+                    kind = _decode_hex_der_private_key(m.group(1))
+                    if kind is None:
+                        continue
+                    dedup = ("sec-hex-der-private-key", m.group(1)[:32])
+                    if dedup in seen_rule_tokens:
+                        continue
+                    seen_rule_tokens.add(dedup)
+                    findings_add(
+                        rule_id="sec-hex-der-private-key",
+                        severity="CRITICAL",
+                        standard="OWASP / PKCS#8 / SEC1 Secret Hygiene",
+                        location=_loc(lineno),
+                        summary=f"Hex-encoded DER private key ({kind}){layer} detected.",
+                        remediation="Remove the encoded private key from source/config, rotate it, and inject it via KMS/vault.",
+                        matched_token=_mask_secret_token(m.group(1)),
+                    )
+
+            # D5: Base32-encoded PEM/DER private keys.
+            for m in _BASE32_RE.finditer(chunk):
+                kind = _decode_base32_private_key(m.group(1))
+                if kind is None:
+                    continue
+                dedup = ("sec-base32-private-key", m.group(1)[:32])
+                if dedup in seen_rule_tokens:
+                    continue
+                seen_rule_tokens.add(dedup)
+                findings_add(
+                    rule_id="sec-base32-private-key",
+                    severity="CRITICAL",
+                    standard="OWASP / PKCS#8 / SEC1 Secret Hygiene",
+                    location=_loc(lineno),
+                    summary=f"{kind}{layer} detected.",
+                    remediation="Remove the encoded private key from source/config, rotate it, and inject it via KMS/vault.",
+                    matched_token=_mask_secret_token(m.group(1)),
+                )
+
+            # Scenario #7: Headerless Base64 PEM/ASN.1 private keys (structurally decoded -> P-256/P-384/P-521/Ed25519/RSA/PQC)
+            matched_b64_spans: set = set()
+            for m in _HEADERLESS_PEM_ASN1_B64_RE.finditer(chunk):
+                tok = m.group(1)
+                if _shannon_entropy(tok) < 3.5:
+                    continue
+                kind = _decode_headerless_b64_private_key(tok)
+                if kind is None:
+                    continue
+                matched_b64_spans.add((m.start(), m.end()))
+                dedup = ("sec-headerless-base64-key", tok[:16])
+                if dedup in seen_rule_tokens:
+                    continue
+                seen_rule_tokens.add(dedup)
+                findings_add(
+                    rule_id="sec-headerless-base64-key",
+                    severity="CRITICAL",
+                    standard="OWASP / PKCS#8 / SEC1 Secret Hygiene (Scenario #7)",
+                    location=_loc(lineno),
+                    summary=f"Headerless Base64 private key blob ({kind}){layer} detected.",
+                    remediation="Remove encoded private key from source/config, rotate immediately, and inject via KMS/vault.",
+                    matched_token=_mask_secret_token(tok),
+                )
+
+            for m in _SECRET_B64_RE.finditer(chunk):
+                if any(s <= m.start() and m.end() <= e for s, e in matched_b64_spans):
+                    continue
+                tok = m.group(1)
+                if _shannon_entropy(tok) < 4.2:
+                    continue
+                if "/" in tok and (not any(c.isupper() for c in tok) or (tok.startswith("/") and tok.count("/") >= 3)):
+                    # File paths such as `src/esp_rfc8784_ppk` or `/home/u/proj/src/psk_tool` (random Base64 is
+                    # ~never all lower-case, and rarely starts with "/" with >= 3 slashes: ~2^-10).
+                    continue
+                left_ctx, right_ctx = _local_field_context(chunk, m.start(), m.end())
+                local_ctx = left_ctx + " " + right_ctx
+                is_explicit_priv = bool(_EXPLICIT_SECRET_KEY_RE.search(left_ctx))
+                if ("=" in left_ctx or ":" in left_ctx or "=" in right_ctx or ":" in right_ctx) and (
+                    is_explicit_priv or (_B64_SECRET_CTX_RE.search(local_ctx) and not _B64_PUBLIC_CTX_RE.search(local_ctx))
+                ):
+                    dedup = ("sec-headerless-base64-key", tok[:16])
+                    if dedup in seen_rule_tokens:
+                        continue
+                    seen_rule_tokens.add(dedup)
+                    findings_add(
+                        rule_id="sec-headerless-base64-key",
+                        severity="CRITICAL",
+                        standard="OWASP / WireGuard & Secret Key Hygiene (Scenario #7)",
+                        location=_loc(lineno),
+                        summary=f"High-entropy 32B-128B Base64 secret/PSK/PPK/private key detected in assignment context{layer}.",
+                        remediation="Move Base64 private keys/PSKs/PPKs out of tracked files into chmod 0600 vault/KMS storage and rotate.",
+                        matched_token=_mask_secret_token(tok),
+                    )
+
+            # Scenario #7 / D6: BIP-39 mnemonics, validated against the official 2048-word list + checksum.
+            for m in _WORD_RUN_RE.finditer(chunk):
+                words = [w.lower() for w in re.findall(r"[A-Za-z]{3,8}", m.group(1))]
+                if len(words) not in (12, 15, 18, 21, 24):
+                    continue
+                left_ctx, right_ctx = _local_field_context(chunk, m.start(), m.end())
+                has_ctx = bool(_MNEMONIC_FIELD_RE.search(left_ctx + " " + right_ctx))
+                verdict = _bip39_verdict(words, has_ctx)
+                if verdict is None:
+                    continue
+                dedup = ("sec-bip39-mnemonic-seed", m.start())
+                if dedup in seen_rule_tokens:
+                    continue
+                seen_rule_tokens.add(dedup)
+                findings_add(
+                    rule_id="sec-bip39-mnemonic-seed",
+                    severity="CRITICAL",
+                    standard="BIP-39 / Custody Secret Hygiene (Scenario #7)",
+                    location=_loc(lineno),
+                    summary=f"{len(words)}-word BIP-39 mnemonic seed phrase detected ({verdict}){layer}.",
+                    remediation="Purge mnemonic seed from repository/history immediately and sweep funds to fresh hardware/HSM-backed custody.",
+                    matched_token=f"[REDACTED BIP-39 mnemonic: {len(words)} words]",
+                )
+
+    _flush_b64_run()
+    _flush_word_arr()
+
+    # D5: whole-text rules (multi-line structures).
+    def _line_of(pos: int) -> int:
+        return text.count("\n", 0, pos) + 1
+
+    hdr = _PUTTY_HEADER_RE.search(text)
+    if hdr is not None and _PUTTY_PRIVATE_RE.search(text, hdr.end()):
+        findings_add(
+            rule_id="sec-putty-private-key",
+            severity="CRITICAL",
+            standard="OWASP / SSH Key Hygiene (PuTTY .ppk)",
+            location=_loc(_line_of(hdr.start())),
+            summary=f"PuTTY private key file (PPK, with Private-Lines section){layer} detected.",
+            remediation="Remove the PPK file from source control, rotate the SSH key pair, and use an agent or hardware token.",
+            matched_token=hdr.group(0)[:64],
+        )
+
+    if '"kty"' in text:
+        jwk_hits = 0
+        for m in _JWK_PRIVATE_MEMBER_RE.finditer(text):
+            window = text[max(0, m.start() - 4096) : m.end() + 4096]
+            kty = _JWK_KTY_RE.search(window)
+            if kty is None:
+                continue
+            member, kty_val = m.group(1), kty.group(1)
+            if (kty_val == "oct") != (member == "k"):
+                continue  # symmetric JWKs carry "k"; asymmetric private JWKs carry "d" (and RSA CRT members)
+            if member not in ("d", "k"):
+                continue
+            jwk_hits += 1
+            findings_add(
+                rule_id="sec-jwk-private-key",
+                severity="CRITICAL",
+                standard="RFC 7517 / RFC 7518 JWK Secret Hygiene",
+                location=_loc(_line_of(m.start())),
+                summary=f"JSON Web Key with private member \"{member}\" (kty={kty_val}){layer} detected.",
+                remediation="Publish only the public JWK (no \"d\"/\"k\" members); rotate the key and move the private JWK to KMS/vault.",
+                matched_token=_mask_secret_token(m.group(2)),
+            )
+            if jwk_hits >= 32:
+                break
+
+    return active_lines
+
+
+def _file_level_checks(ctx: _ScanContext, rel: Path, active_lines: List[Tuple[int, str]]) -> None:
+    """Scenario #4 & #8: file-level contextual checks across active (non-comment) configuration/code."""
+    if not active_lines:
+        return
+    full_active = "\n".join(a for _, a in active_lines)
+    if _STATEFUL_HASHSIG_RE.search(full_active) and not _HSM_GUARD_RE.search(full_active):
+        for lineno, act in active_lines:
+            hm = _STATEFUL_HASHSIG_RE.search(act)
+            if hm is not None:
+                ctx.add(
+                    rule_id="crypto-stateful-hashsig-no-hsm",
+                    severity="HIGH",
+                    standard="NIST SP 800-208 / NSA CNSA 2.0 (Scenario #4)",
+                    location=f"{rel}:{lineno}",
+                    summary=f"Stateful hash-based signature ({hm.group(0)}) configured without an HSM/TPM monotonic state-counter guard.",
+                    remediation="Bind LMS/HSS/XMSS signing state strictly to an HSM/TPM hardware monotonic counter (never VM/container disk snapshots) or migrate to stateless SLH-DSA / ML-DSA-87.",
+                    matched_token=hm.group(0),
+                )
+                break
+
+    if _SHARED_HMAC_ALG_RE.search(full_active) and _MULTI_VERIFIER_CTX_RE.search(full_active):
+        for lineno, act in active_lines:
+            jm = _SHARED_HMAC_ALG_RE.search(act)
+            if jm is not None:
+                ctx.add(
+                    rule_id="crypto-shared-hmac-blast-radius",
+                    severity="MEDIUM",
+                    standard="RFC 7518 / Plan B B4 Asymmetric Verifier Isolation (Scenario #8)",
+                    location=f"{rel}:{lineno}",
+                    summary=f"Shared symmetric JWT/MAC ({jm.group(0)}) paired with multi-service/external verifier context increases key-compromise blast radius.",
+                    remediation="Restrict HS384/HS512 strictly to single-trust-domain internal tokens; use asymmetric ES384 (FIPS 186-5 Hedged) or ML-DSA-87 (FIPS 204) for multi-service verifiers.",
+                    matched_token=jm.group(0),
+                )
+                break
+
+
+def _analyze_blob(
+    ctx: _ScanContext,
+    data: bytes,
+    rel: Path,
+    *,
+    ext: str,
+    total_len: int,
+    inventory_rules: bool,
+    is_sol: bool,
+    depth: int = 0,
+    layer: str = "",
+) -> bool:
+    """Sniff ``data`` by content and run the matching detectors. Returns True if anything was scanned."""
+    if data[:3] == b"\x1f\x8b\x08" and depth < 2:
+        inner = _gunzip_bounded(data, _MAX_GZIP_DECOMPRESSED_BYTES)
+        if inner is None:
+            return False
+        return _analyze_blob(
+            ctx, inner, rel, ext="", total_len=len(inner), inventory_rules=False,
+            is_sol=False, depth=depth + 1, layer=layer + " (inside gzip stream)",
+        )
+    if _container_finding(ctx, rel, data, ext, total_len, layer):
+        return True
+    text, encoding = _sniff_text(data)
+    if text is None:
+        return False
+    enc_layer = layer + (f" (decoded from {encoding.upper()})" if encoding.startswith("utf-16") else "")
+    active = _scan_text_content(
+        ctx, text, rel, line_base=0, inventory_rules=inventory_rules, is_sol=is_sol, layer=enc_layer,
+    )
+    if inventory_rules:
+        _file_level_checks(ctx, rel, active)
+    return True
+
+
+def _count_newlines(path: Path, start: int, end: int) -> Optional[int]:
+    """Count b"\\n" in ``path[start:end]`` by streaming (bounded by `_MAX_LINE_COUNT_BYTES`)."""
+    if end - start > _MAX_LINE_COUNT_BYTES:
+        return None
+    total = 0
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            remaining = end - start
+            while remaining > 0:
+                buf = fh.read(min(1024 * 1024, remaining))
+                if not buf:
+                    break
+                total += buf.count(b"\n")
+                remaining -= len(buf)
+    except OSError:
+        return None
+    return total
+
+
+def _encoding_is_utf16(data: bytes) -> bool:
+    """True if ``data`` sniffs as UTF-16 (used to keep the tail window code-unit aligned)."""
+    return _sniff_text(data[:_MAX_BINARY_INSPECT_BYTES])[1].startswith("utf-16")
+
+
+# Rule IDs introduced by the content-sniffed scanner (PR #4). On files the inventory scan reads as text,
+# only these are taken from the sniffing pass so upstream's tuned results for older rules stay authoritative.
+_PR4_NEW_SECRET_RULE_IDS = frozenset({
+    "sec-hex-der-private-key",
+    "sec-base32-private-key",
+    "sec-putty-private-key",
+    "sec-jwk-private-key",
+    "sec-pgp-private-key-block",
+    "pki-pkcs12-certificates-only",
+    "sec-pkcs12-opaque-contents",
+})
+
+
+def _flush_pr4(ctx: _ScanContext, findings: List[AuditFinding], only: Optional[frozenset] = None) -> None:
+    """Move findings accumulated by the sniffing pass into the main list (optionally filtered by rule ID)."""
+    findings.extend(f for f in ctx.findings if only is None or f.rule_id in only)
+    ctx.findings.clear()
+
+
+def _scan_tail_window(ctx: _ScanContext, path: Path, rel: Path, head: bytes, tail: bytes, size: int) -> bool:
+    """Bounded tail window of a large file: secret rules only, starting at the first full line."""
+    if not tail:
+        return False
+    text, encoding = _sniff_text(tail if not _encoding_is_utf16(head) else tail[(size - _TAIL_SCAN_BYTES) % 2 :])
+    if text is None:
+        return False
+    nl = text.find("\n")
+    text = text[nl + 1 :] if nl != -1 else ""
+    tail_start = size - _TAIL_SCAN_BYTES
+    counted = _count_newlines(path, 0, tail_start) if not encoding.startswith("utf-16") else None
+    line_base = (counted + 1) if counted is not None else 0
+    where = "" if counted is not None else f" (tail window at byte {tail_start}; line relative to window)"
+    _scan_text_content(
+        ctx, text, rel, line_base=line_base, inventory_rules=False, is_sol=False,
+        layer=f" (tail scan of {size}-byte file{where})",
+    )
+    return True
+
+
 def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]] = None) -> Dict[str, object]:
     """Scan code, configuration, and binary key-container files for ECC/PQC & secret-leakage issues."""
     skip = set(ignore_dirs or (".git", "__pycache__", ".venv", "node_modules"))
@@ -2221,6 +2939,7 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
     rfc10024_hybrid_found = False
     ignore_patterns = _load_cryptoshieldignore(target_dir)
     inline_suppressions: Dict[Tuple[str, int], Tuple[str, str]] = {}
+    pr4_ctx = _ScanContext()
 
     compiled_rules = [
         (rule_id, sev, std, re.compile(pattern, re.IGNORECASE), summary, remediation)
@@ -2267,52 +2986,60 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                 )
             continue
 
-        # Extension-agnostic binary key-container check (closes Loop 1 HIGH #2 rename/OID bypass!)
+        # Read head (whole file when small) and, for large files, a bounded tail window (PR #4).
         try:
+            size = path.stat().st_size
             with path.open("rb") as fh:
-                head = fh.read(_MAX_BINARY_INSPECT_BYTES)
+                if size <= MAX_SCANNABLE_TEXT_BYTES + _TAIL_SCAN_BYTES:
+                    head = fh.read()
+                    tail = b""
+                else:
+                    head = fh.read(MAX_SCANNABLE_TEXT_BYTES)
+                    fh.seek(size - _TAIL_SCAN_BYTES)
+                    tail = fh.read(_TAIL_SCAN_BYTES)
         except OSError:
             continue
+        ext = path.suffix.lower()
+        probe = head[:_MAX_BINARY_INSPECT_BYTES]
 
+        # Extension-agnostic binary key-container check (closes Loop 1 HIGH #2 rename/OID bypass!),
+        # with PKCS#12 SafeBag typing: certificate-only bundles are not reported as private keys.
         is_binary_ext = _is_binary_key_file(path)
         looks_binary_container = (
             is_binary_ext
-            or b"\x00" in head
-            or head.startswith((b"\x30", b"\xfe\xed\xfe\xed", b"\xce\xce\xce\xce", b"\x03\xd9\xa2\x9a"))
+            or b"\x00" in probe
+            or probe.startswith((b"\x30", b"\xfe\xed\xfe\xed", b"\xce\xce\xce\xce", b"\x03\xd9\xa2\x9a"))
         )
-        if looks_binary_container:
-            container_kind = _detect_binary_key_container(head, path.suffix.lower())
-            if container_kind is not None:
-                files_scanned += 1
-                findings.append(
-                    AuditFinding(
-                        rule_id="sec-binary-private-key-container",
-                        severity="CRITICAL",
-                        standard="OWASP / PKCS#8 / PKCS#12 / JKS Key Hygiene",
-                        location=f"{rel}:1",
-                        summary=f"Binary private-key container ({container_kind}) committed in workspace.",
-                        remediation="Remove binary keystore/private-key container from repository, rotate keys, and store in KMS/HSM.",
-                        matched_token=container_kind,
-                    )
-                )
-                continue
-            if is_binary_ext:
-                files_scanned += 1
-                continue
+        if looks_binary_container and _container_finding(pr4_ctx, rel, probe, ext, size, ""):
+            files_scanned += 1
+            _flush_pr4(pr4_ctx, findings)
+            continue
+        if is_binary_ext:
+            files_scanned += 1
+            continue
 
-        if not _is_scannable_file(path):
+        upstream_scans_text = (
+            _is_scannable_file(path) and size <= MAX_SCANNABLE_TEXT_BYTES and b"\x00" not in probe
+        )
+        if not upstream_scans_text:
+            # Content-sniffed secret pass for files the inventory scan skips: any extension, UTF-16,
+            # gzip, DER/PKCS#12 blobs, and the tail window of large files (PR #4).
+            scanned = bool(head) and _analyze_blob(
+                pr4_ctx, head, rel, ext=ext, total_len=size, inventory_rules=False, is_sol=False,
+            )
+            scanned = _scan_tail_window(pr4_ctx, path, rel, head, tail, size) or scanned
+            if scanned:
+                files_scanned += 1
+            _flush_pr4(pr4_ctx, findings)
             continue
-        try:
-            st = path.stat()
-            if st.st_size > MAX_SCANNABLE_TEXT_BYTES:
-                continue
-            raw = path.read_bytes()
-        except OSError:
-            continue
-        if len(raw) > MAX_SCANNABLE_TEXT_BYTES or b"\x00" in raw[:_MAX_BINARY_INSPECT_BYTES]:
-            continue
+
+        raw = head
         text = raw.decode("utf-8", errors="ignore")
         files_scanned += 1
+        # PR #4's new secret rules on text the inventory scan also reads. Upstream's existing rules keep
+        # their own tuned results for these files, so only the new rule IDs are taken from this pass.
+        _scan_text_content(pr4_ctx, text, rel, line_base=0, inventory_rules=False, is_sol=ext == ".sol", layer="")
+        _flush_pr4(pr4_ctx, findings, only=_PR4_NEW_SECRET_RULE_IDS)
 
         all_lines = text.splitlines()
         public_pem_body_lines = _find_closed_public_pem_body_lines(all_lines)
@@ -2367,22 +3094,20 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
 
         def _flush_word_arr() -> None:
             nonlocal word_arr_start, word_arr_buf, word_arr_ctx
-            if len(word_arr_buf) in (12, 15, 18, 21, 24):
-                if not any(w in _NON_BIP39_STOPWORDS for w in word_arr_buf):
-                    anchor_hits = sum(1 for w in word_arr_buf if w in _BIP39_ANCHOR_WORDS)
-                    has_ctx = bool(_MNEMONIC_CTX_RE.search(word_arr_ctx))
-                    if (has_ctx and anchor_hits >= 4) or anchor_hits >= int(0.65 * len(word_arr_buf)):
-                        findings.append(
-                            AuditFinding(
-                                rule_id="sec-bip39-mnemonic-seed",
-                                severity="CRITICAL",
-                                standard="BIP-39 / Custody Secret Hygiene (Scenario #7)",
-                                location=f"{rel}:{word_arr_start}",
-                                summary=f"Potential multiline {len(word_arr_buf)}-word BIP-39 mnemonic seed array detected ({anchor_hits}/{len(word_arr_buf)} anchor words).",
-                                remediation="Purge mnemonic seed from repository/history immediately and sweep funds to fresh hardware/HSM-backed custody.",
-                                matched_token=f"{word_arr_buf[0]} {word_arr_buf[1]} ... ({len(word_arr_buf)} words)",
-                            )
-                        )
+            # D6: official 2048-word list + checksum (see _bip39_verdict), no partial-anchor heuristic.
+            verdict = _bip39_verdict(word_arr_buf, bool(_MNEMONIC_FIELD_RE.search(word_arr_ctx)))
+            if verdict is not None:
+                findings.append(
+                    AuditFinding(
+                        rule_id="sec-bip39-mnemonic-seed",
+                        severity="CRITICAL",
+                        standard="BIP-39 / Custody Secret Hygiene (Scenario #7)",
+                        location=f"{rel}:{word_arr_start}",
+                        summary=f"Multiline {len(word_arr_buf)}-word BIP-39 mnemonic seed array detected ({verdict}).",
+                        remediation="Purge mnemonic seed from repository/history immediately and sweep funds to fresh hardware/HSM-backed custody.",
+                        matched_token=f"[REDACTED BIP-39 mnemonic: {len(word_arr_buf)} words]",
+                    )
+                )
             word_arr_start = 0
             word_arr_buf = []
             word_arr_ctx = ""
@@ -2402,6 +3127,7 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
         _SSH_MAC_NEGATION_RE = re.compile(r"^\s*MACs(?:\s*=\s*|\s+)['\"]?-", re.IGNORECASE)
         yaml_deny_indent: Optional[int] = None
         in_json_deny_arr = False
+        in_jdk_deny = False
         is_ovpn_config_file = (
             file_ext_l in {".ovpn", ".gitconfig"}
             or path.name.lower() in {".gitconfig", "gitconfig"}
@@ -2486,6 +3212,14 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                     elif active.rstrip().endswith("[") and _JWT_DENY_ARR_START_RE.search(active):
                         in_json_deny_arr = True
 
+            # E-6: JDK deny-list line, or a backslash continuation of one.
+            jdk_deny_line = False
+            if active and active.strip() and (in_jdk_deny or _JDK_DENYLIST_RE.match(active)):
+                jdk_deny_line = True
+                in_jdk_deny = active.rstrip().endswith("\\")
+            else:
+                in_jdk_deny = False
+
             # Scan line in bounded overlapping chunks so >65 KiB minified lines CANNOT evade detection
             # while active-only rules strictly use already-comment-stripped `active` (Loop 3 LOW-1)!
             seen_rule_tokens: set = set()
@@ -2502,6 +3236,8 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                     jwt_masked_chunk = _JWT_DENY_INLINE_RE.sub("", active_chunk)
                     for rule_id, sev, std, rx, summary, remediation in compiled_rules:
                         if rule_id == "sec-hardcoded-private-key" or is_sol:
+                            continue
+                        if jdk_deny_line and not rule_id.startswith("sec-"):
                             continue
                         if rule_id == "tls-legacy-protocol" and (
                             cf_origin_tls12_only_re.match(active_chunk)
@@ -2565,7 +3301,9 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                     left_ctx, right_ctx = _local_field_context(chunk, m.start(), m.end())
                     local_ctx = left_ctx + " " + right_ctx
                     is_explicit_priv = bool(_EXPLICIT_SECRET_KEY_RE.search(left_ctx))
-                    if is_explicit_priv or (_HEX_SECRET_CTX_RE.search(local_ctx) and not _PUBLIC_DIGEST_CTX_RE.search(local_ctx)):
+                    # D6: `RANDOM_SEED = "<sha256 hex>"`, `rng_seed`, `test_seed`... are not secrets.
+                    secret_ctx = _NONSECRET_SEED_CTX_RE.sub(" ", local_ctx)
+                    if is_explicit_priv or (_HEX_SECRET_CTX_RE.search(secret_ctx) and not _PUBLIC_DIGEST_CTX_RE.search(local_ctx)):
                         dedup = ("sec-raw-hex-private-key", hex_digits[:16])
                         if dedup in seen_rule_tokens:
                             continue
@@ -2641,28 +3379,26 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                     words = [w.lower() for w in re.findall(r"[A-Za-z]{3,8}", m.group(1))]
                     if len(words) not in (12, 15, 18, 21, 24):
                         continue
-                    if any(w in _NON_BIP39_STOPWORDS for w in words):
-                        continue
-                    anchor_hits = sum(1 for w in words if w in _BIP39_ANCHOR_WORDS)
                     left_ctx, right_ctx = _local_field_context(chunk, m.start(), m.end())
-                    local_ctx = left_ctx + " " + right_ctx
-                    has_ctx = bool(_MNEMONIC_CTX_RE.search(local_ctx) or _MNEMONIC_CTX_RE.search(chunk[: min(len(chunk), 160)]))
-                    if (has_ctx and anchor_hits >= 4) or anchor_hits >= int(0.65 * len(words)):
-                        dedup = ("sec-bip39-mnemonic-seed", " ".join(words[:3]))
-                        if dedup in seen_rule_tokens:
-                            continue
-                        seen_rule_tokens.add(dedup)
-                        findings.append(
-                            AuditFinding(
-                                rule_id="sec-bip39-mnemonic-seed",
-                                severity="CRITICAL",
-                                standard="BIP-39 / Custody Secret Hygiene (Scenario #7)",
-                                location=f"{rel}:{lineno}",
-                                summary=f"Potential {len(words)}-word BIP-39 mnemonic seed phrase detected ({anchor_hits}/{len(words)} anchor words).",
-                                remediation="Purge mnemonic seed from repository/history immediately and sweep funds to fresh hardware/HSM-backed custody.",
-                                matched_token=f"{words[0]} {words[1]} ... ({len(words)} words)",
-                            )
+                    has_ctx = bool(_MNEMONIC_FIELD_RE.search(left_ctx + " " + right_ctx))
+                    verdict = _bip39_verdict(words, has_ctx)
+                    if verdict is None:
+                        continue
+                    dedup = ("sec-bip39-mnemonic-seed", " ".join(words[:3]))
+                    if dedup in seen_rule_tokens:
+                        continue
+                    seen_rule_tokens.add(dedup)
+                    findings.append(
+                        AuditFinding(
+                            rule_id="sec-bip39-mnemonic-seed",
+                            severity="CRITICAL",
+                            standard="BIP-39 / Custody Secret Hygiene (Scenario #7)",
+                            location=f"{rel}:{lineno}",
+                            summary=f"{len(words)}-word BIP-39 mnemonic seed phrase detected ({verdict}).",
+                            remediation="Purge mnemonic seed from repository/history immediately and sweep funds to fresh hardware/HSM-backed custody.",
+                            matched_token=f"[REDACTED BIP-39 mnemonic: {len(words)} words]",
                         )
+                    )
 
         _flush_b64_run()
         _flush_word_arr()
@@ -3416,6 +4152,14 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                         matched_token="rabbitmq-implicit-cleartext-listener",
                     )
                 )
+
+            # Enterprise estates: JVM/.NET crypto APIs, disabled verification, cleartext channels, XML signatures,
+            # payment-HSM keys, cloud KMS inventory, SSH authorized keys (see enterprise_estate_rules.py).
+            scan_enterprise_estate(
+                str(rel), name_lower, ext_lower, active_lines,
+                lambda **kw: findings.append(AuditFinding(**kw)),
+                string_masked_lines=c_string_masked_lines,
+            )
 
             # Wave B1.2: Enterprise & Top OSS Runtimes (Go crypto/tls, Rust rustls/reqwest, Java/Spring Boot, Elasticsearch/OpenSearch, Postfix)
             for lineno, act in active_lines:
@@ -11809,7 +12553,1724 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                                     )
                                 )
 
-    # REX-002, RT-B33-08, RT-B53-05, RT-B63-H4, Wave B1.4, Wave B2.4, Wave B3.4 & Wave B4.4 (RT-B44-H1): Non-suppressible CRITICAL tokens!
+            # ------------------------------------------------------------------
+            # Plan B Round 4 — Wave B5.4: Multi-Cloud KMS/HSM Terraform, Bitcoin
+            # Miniscript Vault YAML, Ethereum Web3Signer YAML & EIP-712 JSON
+            # ------------------------------------------------------------------
+            if path.suffix.lower() in {".tf", ".hcl"}:
+                _KMS_RES_TYPES = frozenset({
+                    "aws_kms_key",
+                    "google_kms_crypto_key",
+                    "azurerm_key_vault_key",
+                    "azurerm_key_vault",
+                })
+                _HCL_VAR_PREFIXES = ("var.", "local.", "module.", "data.", "each.", "count.")
+                if any(rt in text for rt in _KMS_RES_TYPES):
+                    kms_hcl = strip_hcl_comments_and_heredocs(all_lines)
+                    kms_res_type = ""
+                    kms_res_ln = 1
+                    kms_depth = 0
+                    kms_seen_open = False
+                    kms_code_lines: List[Tuple[int, str]] = []
+                    kms_pol_lines: List[Tuple[int, str, bool]] = []
+
+                    def _parse_kms_dur_sec(raw_d: str) -> Optional[float]:
+                        ds = raw_d.strip().strip("\"'").strip()
+                        m_ds = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(s|m|h|d)?$", ds, re.IGNORECASE)
+                        if not m_ds:
+                            return None
+                        val = float(m_ds.group(1))
+                        if not math.isfinite(val):
+                            return None
+                        unit = (m_ds.group(2) or "s").lower()
+                        mult = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}[unit]
+                        return val * mult
+
+                    def _extract_policy_rhs_blob(
+                        plines: List[Tuple[int, str, bool]]
+                    ) -> Tuple[str, List[Tuple[int, str]]]:
+                        """Extract strictly `policy = ...` attribute value(s) from aws_kms_key lines (RT-B54-L2-C3, L3-C1)."""
+                        out_lines: List[Tuple[int, str]] = []
+                        res_depth = 0
+                        in_pol_expr = False
+                        in_pol_hd = False
+                        pending_pol_rhs = False
+                        p_paren = 0
+                        p_brace = 0
+                        p_brack = 0
+                        p_opened = False
+
+                        def _delims_delta(seg: str) -> Tuple[int, int, int, bool]:
+                            dp = db = dk = 0
+                            opened_any = False
+                            in_q = False
+                            esc_q = False
+                            for ch in seg:
+                                if in_q:
+                                    if esc_q:
+                                        esc_q = False
+                                    elif ch == "\\":
+                                        esc_q = True
+                                    elif ch == '"':
+                                        in_q = False
+                                else:
+                                    if ch == '"':
+                                        in_q = True
+                                    elif ch == "(":
+                                        dp += 1
+                                        opened_any = True
+                                    elif ch == ")":
+                                        dp -= 1
+                                    elif ch == "{":
+                                        db += 1
+                                        opened_any = True
+                                    elif ch == "}":
+                                        db -= 1
+                                    elif ch == "[":
+                                        dk += 1
+                                        opened_any = True
+                                    elif ch == "]":
+                                        dk -= 1
+                            return dp, db, dk, opened_any
+
+                        def _find_first_unquoted_lbrace(seg: str) -> int:
+                            in_q = False
+                            esc_q = False
+                            for i_c, ch in enumerate(seg):
+                                if in_q:
+                                    if esc_q:
+                                        esc_q = False
+                                    elif ch == "\\":
+                                        esc_q = True
+                                    elif ch == '"':
+                                        in_q = False
+                                else:
+                                    if ch == '"':
+                                        in_q = True
+                                    elif ch == "{":
+                                        return i_c
+                            return -1
+
+                        def _find_top_level_policy_rhs(seg: str) -> Optional[str]:
+                            """Find `policy = <rhs>` at local nesting depth 0 outside double-quoted strings."""
+                            in_q = False
+                            esc_q = False
+                            nest = 0
+                            n_seg = len(seg)
+                            i = 0
+                            while i < n_seg:
+                                ch = seg[i]
+                                if in_q:
+                                    if esc_q:
+                                        esc_q = False
+                                    elif ch == "\\":
+                                        esc_q = True
+                                    elif ch == '"':
+                                        in_q = False
+                                    i += 1
+                                    continue
+                                if ch == '"':
+                                    in_q = True
+                                    i += 1
+                                    continue
+                                if ch in "{[(":
+                                    nest += 1
+                                    i += 1
+                                    continue
+                                if ch in "}])":
+                                    nest = max(0, nest - 1)
+                                    i += 1
+                                    continue
+                                if nest == 0 and seg[i : i + 6] == "policy":
+                                    prev_ok = (i == 0) or not (seg[i - 1].isalnum() or seg[i - 1] in "_-")
+                                    if prev_ok:
+                                        j = i + 6
+                                        while j < n_seg and seg[j] in " \t":
+                                            j += 1
+                                        if j < n_seg and seg[j] == "=" and (j + 1 >= n_seg or seg[j + 1] != "="):
+                                            return seg[j + 1 :]
+                                i += 1
+                            return None
+
+                        def _extract_quoted_literal(seg: str) -> str:
+                            """Extract the first double-quoted string literal (unescaping \\\" and \\\\)."""
+                            esc_q = False
+                            end_i = len(seg)
+                            for i_q in range(1, len(seg)):
+                                ch = seg[i_q]
+                                if esc_q:
+                                    esc_q = False
+                                elif ch == "\\":
+                                    esc_q = True
+                                elif ch == '"':
+                                    end_i = i_q
+                                    break
+                            return seg[1:end_i].replace('\\"', '"').replace("\\\\", "\\")
+
+                        def _consume_pol_rhs(ln_p: int, rhs_raw: str) -> None:
+                            nonlocal in_pol_expr, in_pol_hd, pending_pol_rhs, p_paren, p_brace, p_brack, p_opened
+                            rhs = rhs_raw.strip()
+                            if not rhs:
+                                pending_pol_rhs = True
+                                return
+                            pending_pol_rhs = False
+                            if rhs.startswith("<<"):
+                                in_pol_hd = True
+                            elif rhs.startswith('"'):
+                                out_lines.append((ln_p, _extract_quoted_literal(rhs)))
+                            else:
+                                out_lines.append((ln_p, rhs))
+                                dp, db, dk, op = _delims_delta(rhs)
+                                if op and (dp > 0 or db > 0 or dk > 0):
+                                    in_pol_expr = True
+                                    p_paren, p_brace, p_brack, p_opened = dp, db, dk, True
+
+                        for ln_p, txt_p, is_hd in plines:
+                            if in_pol_hd:
+                                if is_hd:
+                                    out_lines.append((ln_p, txt_p))
+                                    continue
+                                in_pol_hd = False
+                                res_depth += hcl_brace_delta(txt_p)
+                                continue
+                            if pending_pol_rhs:
+                                if is_hd:
+                                    out_lines.append((ln_p, txt_p))
+                                    continue
+                                if not txt_p.strip():
+                                    continue
+                                _consume_pol_rhs(ln_p, txt_p)
+                                res_depth += hcl_brace_delta(txt_p)
+                                continue
+                            if in_pol_expr:
+                                out_lines.append((ln_p, txt_p))
+                                if not is_hd:
+                                    dp, db, dk, op = _delims_delta(txt_p)
+                                    p_paren += dp
+                                    p_brace += db
+                                    p_brack += dk
+                                    p_opened = p_opened or op
+                                    res_depth += hcl_brace_delta(txt_p)
+                                    if p_opened and p_paren <= 0 and p_brace <= 0 and p_brack <= 0:
+                                        in_pol_expr = False
+                                continue
+                            if is_hd:
+                                continue
+                            work_txt = txt_p
+                            if res_depth == 0:
+                                lb_idx = _find_first_unquoted_lbrace(txt_p)
+                                if lb_idx >= 0:
+                                    res_depth = 1
+                                    work_txt = txt_p[lb_idx + 1 :]
+                                else:
+                                    continue
+                            if res_depth == 1:
+                                pol_rhs = _find_top_level_policy_rhs(work_txt)
+                                if pol_rhs is not None:
+                                    _consume_pol_rhs(ln_p, pol_rhs)
+                            res_depth += hcl_brace_delta(work_txt)
+                        return "\n".join(t for _, t in out_lines), out_lines
+
+                    def _extract_iam_statements(blob: str) -> List[str]:
+                        """Extract every `{ ... }` Statement object from AWS KMS HCL/JSON policy text (RT-B54-L1-C6/H1, L2-C3)."""
+                        stmts: List[str] = []
+                        n_b = len(blob)
+                        found_stmt_key = False
+                        for m_st in re.finditer(r'(?:"Statement"|\bStatement)\s*(?::|=)\s*(\[|\{)', blob, re.IGNORECASE):
+                            found_stmt_key = True
+                            opener = m_st.group(1)
+                            if opener == "{":
+                                idx_b = m_st.end() - 1
+                                in_q = False
+                                esc_q = False
+                                obj_depth = 0
+                                obj_start = idx_b
+                                while idx_b < n_b:
+                                    ch = blob[idx_b]
+                                    if in_q:
+                                        if esc_q:
+                                            esc_q = False
+                                        elif ch == "\\":
+                                            esc_q = True
+                                        elif ch == '"':
+                                            in_q = False
+                                    else:
+                                        if ch == '"':
+                                            in_q = True
+                                        elif ch == "{":
+                                            obj_depth += 1
+                                        elif ch == "}":
+                                            obj_depth -= 1
+                                            if obj_depth == 0:
+                                                stmts.append(blob[obj_start : idx_b + 1])
+                                                break
+                                    idx_b += 1
+                                continue
+                            idx_b = m_st.end()
+                            in_q = False
+                            esc_q = False
+                            obj_depth = 0
+                            obj_start = -1
+                            arr_depth = 1
+                            while idx_b < n_b and arr_depth > 0:
+                                ch = blob[idx_b]
+                                if in_q:
+                                    if esc_q:
+                                        esc_q = False
+                                    elif ch == "\\":
+                                        esc_q = True
+                                    elif ch == '"':
+                                        in_q = False
+                                else:
+                                    if ch == '"':
+                                        in_q = True
+                                    elif ch == "[" and obj_depth == 0:
+                                        arr_depth += 1
+                                    elif ch == "]" and obj_depth == 0:
+                                        arr_depth -= 1
+                                    elif ch == "{":
+                                        if obj_depth == 0:
+                                            obj_start = idx_b
+                                        obj_depth += 1
+                                    elif ch == "}":
+                                        if obj_depth > 0:
+                                            obj_depth -= 1
+                                            if obj_depth == 0 and obj_start >= 0:
+                                                stmts.append(blob[obj_start : idx_b + 1])
+                                                obj_start = -1
+                                idx_b += 1
+                        if not found_stmt_key and re.search(
+                            r'(?:"Principal"|\bPrincipal|(?:"NotPrincipal"|\bNotPrincipal)|(?:"Action"|\bAction))\s*(?::|=)',
+                            blob,
+                            re.IGNORECASE,
+                        ):
+                            return [blob]
+                        return stmts
+
+                    def _extract_top_level_iam_kv(stmt: str) -> List[Tuple[str, str]]:
+                        """Parse top-level key/value pairs of an IAM Statement `{ ... }` (immune to nested Condition keys, RT-B54-L2-C3)."""
+                        s_st = stmt.strip()
+                        if s_st.startswith("{") and s_st.endswith("}"):
+                            s_st = s_st[1:-1]
+                        pairs: List[Tuple[str, str]] = []
+                        idx = 0
+                        n_s = len(s_st)
+                        while idx < n_s:
+                            while idx < n_s and s_st[idx] in " \t\r\n,;":
+                                idx += 1
+                            if idx >= n_s:
+                                break
+                            # Read key (quoted or bare identifier)
+                            if s_st[idx] == '"':
+                                idx += 1
+                                k_start = idx
+                                esc_k = False
+                                while idx < n_s:
+                                    ch = s_st[idx]
+                                    if esc_k:
+                                        esc_k = False
+                                    elif ch == "\\":
+                                        esc_k = True
+                                    elif ch == '"':
+                                        break
+                                    idx += 1
+                                key = s_st[k_start:idx].strip().lower()
+                                if idx < n_s and s_st[idx] == '"':
+                                    idx += 1
+                            else:
+                                k_start = idx
+                                while idx < n_s and (s_st[idx].isalnum() or s_st[idx] in "_-"):
+                                    idx += 1
+                                key = s_st[k_start:idx].strip().lower()
+                            while idx < n_s and s_st[idx] in " \t\r\n":
+                                idx += 1
+                            if idx >= n_s or s_st[idx] not in (":", "="):
+                                # Skip to next newline/comma to recover cleanly
+                                while idx < n_s and s_st[idx] not in "\n,":
+                                    idx += 1
+                                continue
+                            idx += 1  # consume `:` or `=`
+                            while idx < n_s and s_st[idx] in " \t\r\n":
+                                idx += 1
+                            if idx >= n_s:
+                                break
+                            v_start = idx
+                            ch0 = s_st[idx]
+                            if ch0 in "{[(":
+                                open_c = ch0
+                                close_c = {"{": "}", "[": "]", "(": ")"}[ch0]
+                                depth = 0
+                                in_q = False
+                                esc_q = False
+                                while idx < n_s:
+                                    c = s_st[idx]
+                                    if in_q:
+                                        if esc_q:
+                                            esc_q = False
+                                        elif c == "\\":
+                                            esc_q = True
+                                        elif c == '"':
+                                            in_q = False
+                                    else:
+                                        if c == '"':
+                                            in_q = True
+                                        elif c == open_c:
+                                            depth += 1
+                                        elif c == close_c:
+                                            depth -= 1
+                                            if depth == 0:
+                                                idx += 1
+                                                break
+                                    idx += 1
+                            elif ch0 == '"':
+                                idx += 1
+                                esc_q = False
+                                while idx < n_s:
+                                    c = s_st[idx]
+                                    if esc_q:
+                                        esc_q = False
+                                    elif c == "\\":
+                                        esc_q = True
+                                    elif c == '"':
+                                        idx += 1
+                                        break
+                                    idx += 1
+                            else:
+                                while idx < n_s and s_st[idx] not in ",\n}":
+                                    idx += 1
+                            val = s_st[v_start:idx].strip()
+                            if key:
+                                pairs.append((key, val))
+                        return pairs
+
+                    def _flush_kms_res() -> None:
+                        nonlocal kms_res_type, kms_res_ln, kms_depth, kms_seen_open
+                        if not kms_res_type:
+                            return
+                        rt = kms_res_type
+                        start_ln = kms_res_ln
+                        code_lns = list(kms_code_lines)
+                        pol_lns = list(kms_pol_lines)
+                        kms_res_type = ""
+                        kms_depth = 0
+                        kms_seen_open = False
+                        kms_code_lines.clear()
+                        kms_pol_lines.clear()
+
+                        if rt == "aws_kms_key":
+                            for ln_k, ck in code_lns:
+                                m_spec = re.search(r'\b(?:customer_master_key_spec|key_spec)\s*=\s*"([^"]+)"', ck, re.IGNORECASE)
+                                if m_spec:
+                                    sp_u = m_spec.group(1).strip().upper()
+                                    if sp_u in {"ECC_NIST_P256", "RSA_2048"}:
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="HIGH",
+                                                standard="Chrome 164 / NSA PP-26-4956 / AWS KMS / Plan B Wave B5.4",
+                                                location=f"{rel}:{ln_k}",
+                                                summary=f"AWS KMS signing key uses legacy spec `{sp_u}` (non-compliant with P-384 / RSA-3072+ floor).",
+                                                remediation="Set `customer_master_key_spec = \"ECC_NIST_P384\"` (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-weak-signing-curve",
+                                            )
+                                        )
+                                m_del = re.search(r"\bdeletion_window_in_days\s*=\s*([^\s#/,}]+)", ck, re.IGNORECASE)
+                                if m_del:
+                                    dv = m_del.group(1).strip().strip("\"'")
+                                    # RT-B54-L1-M1: Skip Terraform variable/local references
+                                    if not dv.lower().startswith(_HCL_VAR_PREFIXES):
+                                        if not re.match(r"^\d+$", dv) or int(dv) < 30:
+                                            findings.append(
+                                                AuditFinding(
+                                                    rule_id="custody-kms-signer-eip712-weak",
+                                                    severity="HIGH",
+                                                    standard="Institutional Custody Resilience / AWS KMS / Plan B Wave B5.4",
+                                                    location=f"{rel}:{ln_k}",
+                                                    summary=f"AWS KMS key sets short or invalid `deletion_window_in_days = {dv}` (< 30 days).",
+                                                    remediation="Set `deletion_window_in_days = 30` (`cloud_kms_signing_key_policy.tf`).",
+                                                    matched_token="cloud-kms-short-deletion-window",
+                                                )
+                                            )
+                            # RT-B54-L1-C6/H1, L2-C3/H3: Strictly scope to `policy = ...` RHS and top-level statement KV pairs!
+                            pol_blob, pol_rhs_lns = _extract_policy_rhs_blob(pol_lns)
+                            wp_emitted = False
+                            wa_emitted = False
+                            for stmt in _extract_iam_statements(pol_blob):
+                                kv_list = _extract_top_level_iam_kv(stmt)
+                                eff_vals = [v.strip().strip('"').strip().lower() for k, v in kv_list if k == "effect"]
+                                # Only skip if top-level Effect is unambiguously Deny (fail-closed on duplicate/Allow!)
+                                if eff_vals and all(e == "deny" for e in eff_vals):
+                                    continue
+                                # Check Principal / NotPrincipal at top level of Statement (RT-B54-L2-H3)
+                                if not wp_emitted:
+                                    has_wp = False
+                                    wp_reason = 'AWS KMS key policy grants wildcard `Principal: "*"` (public/unbounded key access).'
+                                    for k_st, v_st in kv_list:
+                                        if k_st == "notprincipal":
+                                            has_wp = True
+                                            wp_reason = "AWS KMS key policy Allow statement uses `NotPrincipal` (grants unbounded access to all non-excluded principals)."
+                                            break
+                                        if k_st == "principal":
+                                            if re.search(r'"\*"', v_st) or re.search(r'"arn:[^"]*\*[^"]*"', v_st, re.IGNORECASE):
+                                                has_wp = True
+                                                if re.search(r'"arn:[^"]*\*[^"]*"', v_st, re.IGNORECASE) and not re.search(r'"\*"', v_st):
+                                                    wp_reason = "AWS KMS key policy grants wildcard ARN in `Principal` (unbounded cross-account/role access)."
+                                                break
+                                    if has_wp:
+                                        wp_emitted = True
+                                        wp_ln = start_ln
+                                        for ln_p, pl in pol_rhs_lns:
+                                            if ("principal" in pl.lower() and ("*" in pl or "notprincipal" in pl.lower())):
+                                                wp_ln = ln_p
+                                                break
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="CRITICAL",
+                                                standard="Least-Privilege Custody IAM / AWS KMS / Plan B Wave B5.4",
+                                                location=f"{rel}:{wp_ln}",
+                                                summary=wp_reason,
+                                                remediation="Pin `Principal` to an explicit non-wildcard IAM signer role ARN (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-wildcard-policy",
+                                            )
+                                        )
+                                # Check top-level Action (strictly NOT NotAction!) for "kms:*" or "*"
+                                if not wa_emitted:
+                                    has_wa = any(
+                                        k_st == "action" and bool(re.search(r'"(?:kms:\*|\*)"', v_st, re.IGNORECASE))
+                                        for k_st, v_st in kv_list
+                                    )
+                                    if has_wa:
+                                        wa_emitted = True
+                                        wa_ln = start_ln
+                                        for ln_p, pl in pol_rhs_lns:
+                                            if re.search(r'(?:"Action"|\bAction)\b', pl, re.IGNORECASE) and ("kms:*" in pl.lower() or '"*"' in pl):
+                                                wa_ln = ln_p
+                                                break
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="HIGH",
+                                                standard="Least-Privilege Custody IAM / AWS KMS / Plan B Wave B5.4",
+                                                location=f"{rel}:{wa_ln}",
+                                                summary="AWS KMS key policy grants wildcard `Action: \"kms:*\"` instead of least-privilege signing actions.",
+                                                remediation="Restrict `Action` to `[\"kms:Sign\", \"kms:GetPublicKey\", \"kms:DescribeKey\"]` (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-wildcard-policy",
+                                            )
+                                        )
+
+                        elif rt == "google_kms_crypto_key":
+                            gcp_purpose = ""
+                            gcp_prot = ""
+                            gcp_prot_ln = start_ln
+                            for ln_k, ck in code_lns:
+                                m_pur = re.search(r'\bpurpose\s*=\s*"([^"]+)"', ck, re.IGNORECASE)
+                                if m_pur:
+                                    gcp_purpose = m_pur.group(1).strip().upper()
+                                m_alg = re.search(r'\balgorithm\s*=\s*"([^"]+)"', ck, re.IGNORECASE)
+                                if m_alg:
+                                    au = m_alg.group(1).strip().upper()
+                                    # RT-B54-L1-H8: Exact P-256 / RSA-2048 match (do NOT misclassify EC_SIGN_SECP256K1_SHA256!)
+                                    if re.search(r"(?:^|_)P256(?:_|$)|_2048_", au):
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="HIGH",
+                                                standard="Chrome 164 / NSA PP-26-4956 / GCP Cloud KMS / Plan B Wave B5.4",
+                                                location=f"{rel}:{ln_k}",
+                                                summary=f"GCP Cloud KMS signing key uses weak algorithm `{au}` (< P-384 / RSA-3072).",
+                                                remediation="Set `algorithm = \"EC_SIGN_P384_SHA384\"` with `protection_level = \"HSM\"` (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-weak-signing-curve",
+                                            )
+                                        )
+                                m_pl = re.search(r'\bprotection_level\s*=\s*"([^"]+)"', ck, re.IGNORECASE)
+                                if m_pl:
+                                    gcp_prot = m_pl.group(1).strip().upper()
+                                    gcp_prot_ln = ln_k
+                                m_dd = re.search(r'\bdestroy_scheduled_duration\s*=\s*"([^"]+)"', ck, re.IGNORECASE)
+                                if m_dd:
+                                    dsec = _parse_kms_dur_sec(m_dd.group(1))
+                                    if dsec is None or dsec < 2_592_000.0:
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="HIGH",
+                                                standard="Custody Key Destruction Safety / GCP Cloud KMS / Plan B Wave B5.4",
+                                                location=f"{rel}:{ln_k}",
+                                                summary=f"GCP Cloud KMS `destroy_scheduled_duration = \"{m_dd.group(1)}\"` is below 30 days (`2592000s`).",
+                                                remediation="Set `destroy_scheduled_duration = \"2592000s\"` and `prevent_destroy = true` (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-short-deletion-window",
+                                            )
+                                        )
+                            # RT-B54-L1-H8: Fail-closed unless protection_level is hardware/external HSM!
+                            _GCP_HSM_LEVELS = {"HSM", "EXTERNAL", "EXTERNAL_VPC"}
+                            if (gcp_prot and gcp_prot not in _GCP_HSM_LEVELS) or (not gcp_prot and gcp_purpose == "ASYMMETRIC_SIGN"):
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="HIGH",
+                                        standard="FIPS 140-3 Level 3 HSM / GCP Cloud KMS / Plan B Wave B5.4",
+                                        location=f"{rel}:{gcp_prot_ln}",
+                                        summary=f"GCP Cloud KMS key uses `{gcp_prot or 'default SOFTWARE'}` protection instead of hardware `HSM`.",
+                                        remediation="Set `protection_level = \"HSM\"` inside `version_template` (`cloud_kms_signing_key_policy.tf`).",
+                                        matched_token="cloud-kms-software-protection",
+                                    )
+                                )
+
+                        elif rt == "azurerm_key_vault_key":
+                            az_kt = ""
+                            az_kt_ln = start_ln
+                            az_curve_seen = False
+                            az_key_size_entries: List[Tuple[int, str]] = []
+                            for ln_k, ck in code_lns:
+                                m_kt = re.search(r'\bkey_type\s*=\s*"([^"]+)"', ck, re.IGNORECASE)
+                                if m_kt:
+                                    az_kt = m_kt.group(1).strip().upper()
+                                    az_kt_ln = ln_k
+                                    # RT-B54-L1-H7: Catch EC, RSA, AND OCT software key types!
+                                    if az_kt in {"EC", "RSA", "OCT"}:
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="HIGH",
+                                                standard="FIPS 140-3 HSM / Azure Key Vault / Plan B Wave B5.4",
+                                                location=f"{rel}:{ln_k}",
+                                                summary=f"Azure Key Vault key uses software `key_type = \"{az_kt}\"` instead of hardware-backed `EC-HSM`/`RSA-HSM`/`oct-HSM`.",
+                                                remediation="Use `key_type = \"EC-HSM\"` with `curve = \"P-384\"` and `exportable = false` (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-software-protection",
+                                            )
+                                        )
+                                m_cv = re.search(r'\bcurve\s*=\s*"([^"]+)"', ck, re.IGNORECASE)
+                                if m_cv:
+                                    az_curve_seen = True
+                                    cv_u = m_cv.group(1).strip().upper()
+                                    if cv_u in {"P-256", "P256"}:
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="HIGH",
+                                                standard="Chrome 164 / NSA PP-26-4956 / Azure Key Vault / Plan B Wave B5.4",
+                                                location=f"{rel}:{ln_k}",
+                                                summary=f"Azure Key Vault signing key uses legacy curve `{cv_u}` (< P-384).",
+                                                remediation="Upgrade `curve = \"P-384\"` (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-weak-signing-curve",
+                                            )
+                                        )
+                                m_ks = re.search(r"\bkey_size\s*=\s*([^\s#/,}]+)", ck, re.IGNORECASE)
+                                if m_ks:
+                                    az_key_size_entries.append((ln_k, m_ks.group(1).strip().strip("\"'")))
+                                m_exp = re.search(r"\bexportable\s*=\s*([^\s#/,}]+)", ck, re.IGNORECASE)
+                                if m_exp:
+                                    ex_v = m_exp.group(1).strip().strip("\"'").lower()
+                                    if ex_v != "false":
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="CRITICAL",
+                                                standard="FIPS 140-3 Level 3 HSM / Azure Key Vault / Plan B Wave B5.4",
+                                                location=f"{rel}:{ln_k}",
+                                                summary=f"Azure Key Vault key sets `exportable = {m_exp.group(1)}` — private signing key material is extractable.",
+                                                remediation="Set `exportable = false` (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-key-exportable",
+                                            )
+                                        )
+                            if not az_kt:
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="HIGH",
+                                        standard="FIPS 140-3 HSM / Azure Key Vault / Plan B Wave B5.4",
+                                        location=f"{rel}:{az_kt_ln}",
+                                        summary="Azure Key Vault key omits explicit hardware `key_type = \"EC-HSM\"`.",
+                                        remediation="Set `key_type = \"EC-HSM\"` and `curve = \"P-384\"` (`cloud_kms_signing_key_policy.tf`).",
+                                        matched_token="cloud-kms-software-protection",
+                                    )
+                                )
+                            # RT-B54-L1-H7: Azure EC/EC-HSM defaults `curve` to P-256 when omitted!
+                            if az_kt in {"EC", "EC-HSM"} and not az_curve_seen:
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="HIGH",
+                                        standard="Chrome 164 / NSA PP-26-4956 / Azure Key Vault / Plan B Wave B5.4",
+                                        location=f"{rel}:{az_kt_ln}",
+                                        summary=f"Azure Key Vault `{az_kt}` key omits `curve` (defaults to `P-256`, failing P-384 floor).",
+                                        remediation="Explicitly set `curve = \"P-384\"` (`cloud_kms_signing_key_policy.tf`).",
+                                        matched_token="cloud-kms-weak-signing-curve",
+                                    )
+                                )
+                            # RT-B54-L1-H7 & M1: Scope RSA key_size < 3072 check strictly to RSA/RSA-HSM & skip var.*!
+                            if az_kt in {"RSA", "RSA-HSM"}:
+                                for ln_ks, ks_s in az_key_size_entries:
+                                    if ks_s.lower().startswith(_HCL_VAR_PREFIXES):
+                                        continue
+                                    if not re.match(r"^\d+$", ks_s) or int(ks_s) < 3072:
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="HIGH",
+                                                standard="NSA PP-26-4956 / Azure Key Vault / Plan B Wave B5.4",
+                                                location=f"{rel}:{ln_ks}",
+                                                summary=f"Azure Key Vault RSA key uses insufficient `key_size = {ks_s}` (< 3072 bits).",
+                                                remediation="Use `key_type = \"EC-HSM\"` + `curve = \"P-384\"` (or RSA `>= 3072`) (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-weak-signing-curve",
+                                            )
+                                        )
+
+                        elif rt == "azurerm_key_vault":
+                            purge_ok = False
+                            purge_flagged = False
+                            for ln_k, ck in code_lns:
+                                m_pp = re.search(r"\bpurge_protection_enabled\s*=\s*([^\s#/,}]+)", ck, re.IGNORECASE)
+                                if m_pp:
+                                    pv = m_pp.group(1).strip().strip("\"'").lower()
+                                    if pv == "true":
+                                        purge_ok = True
+                                    elif not pv.startswith(_HCL_VAR_PREFIXES):
+                                        purge_flagged = True
+                                        findings.append(
+                                            AuditFinding(
+                                                rule_id="custody-kms-signer-eip712-weak",
+                                                severity="HIGH",
+                                                standard="Custody Resilience / Azure Key Vault / Plan B Wave B5.4",
+                                                location=f"{rel}:{ln_k}",
+                                                summary=f"Azure Key Vault disables `purge_protection_enabled = {m_pp.group(1)}` (permanent key destruction risk).",
+                                                remediation="Set `purge_protection_enabled = true` and `soft_delete_retention_days = 90` (`cloud_kms_signing_key_policy.tf`).",
+                                                matched_token="cloud-kms-short-deletion-window",
+                                            )
+                                        )
+                                m_sd = re.search(r"\bsoft_delete_retention_days\s*=\s*([^\s#/,}]+)", ck, re.IGNORECASE)
+                                if m_sd:
+                                    sdv = m_sd.group(1).strip().strip("\"'")
+                                    if not sdv.lower().startswith(_HCL_VAR_PREFIXES):
+                                        if not re.match(r"^\d+$", sdv) or int(sdv) < 30:
+                                            findings.append(
+                                                AuditFinding(
+                                                    rule_id="custody-kms-signer-eip712-weak",
+                                                    severity="HIGH",
+                                                    standard="Custody Resilience / Azure Key Vault / Plan B Wave B5.4",
+                                                    location=f"{rel}:{ln_k}",
+                                                    summary=f"Azure Key Vault sets short `soft_delete_retention_days = {sdv}` (< 30 days).",
+                                                    remediation="Set `soft_delete_retention_days = 90` (`cloud_kms_signing_key_policy.tf`).",
+                                                    matched_token="cloud-kms-short-deletion-window",
+                                                )
+                                            )
+                            if not purge_ok and not purge_flagged:
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="HIGH",
+                                        standard="Custody Resilience / Azure Key Vault / Plan B Wave B5.4",
+                                        location=f"{rel}:{start_ln}",
+                                        summary="Azure Key Vault omits `purge_protection_enabled = true` (Azure defaults to false).",
+                                        remediation="Explicitly set `purge_protection_enabled = true` (`cloud_kms_signing_key_policy.tf`).",
+                                        matched_token="cloud-kms-short-deletion-window",
+                                    )
+                                )
+
+                    for ln_k, code_k, in_hd_k in kms_hcl:
+                        raw_k = all_lines[ln_k - 1] if 1 <= ln_k <= len(all_lines) else ""
+                        if not kms_res_type and not in_hd_k:
+                            m_kr = re.match(
+                                r'^\s*resource\s+"(aws_kms_key|google_kms_crypto_key|azurerm_key_vault_key|azurerm_key_vault)"\s+"[^"]+"\s*',
+                                code_k,
+                            )
+                            if m_kr:
+                                kms_res_type = m_kr.group(1)
+                                kms_res_ln = ln_k
+                                kms_depth = 0
+                                kms_seen_open = False
+                                kms_code_lines.clear()
+                                kms_pol_lines.clear()
+                        if kms_res_type:
+                            # RT-B54-L1-H1, L2-C3: Keep comment-stripped code_k for HCL, raw_k ONLY inside heredocs, preserving in_hd_k!
+                            kms_pol_lines.append((ln_k, raw_k if in_hd_k else code_k, in_hd_k))
+                            if not in_hd_k:
+                                kms_code_lines.append((ln_k, code_k))
+                                if hcl_has_unquoted_open_brace(code_k):
+                                    kms_seen_open = True
+                                kms_depth += hcl_brace_delta(code_k)
+                                if kms_seen_open and kms_depth <= 0:
+                                    _flush_kms_res()
+                    if kms_res_type:
+                        _flush_kms_res()
+
+            if path.suffix.lower() in {".yaml", ".yml"}:
+                from urllib.parse import parse_qsl, urlsplit
+
+                b54_docs: List[List[Tuple[int, str]]] = []
+                b54_cur: List[Tuple[int, str]] = []
+                for idx_54, raw_54 in enumerate(all_lines, start=1):
+                    if re.match(r"^\s*---\s*(?:#.*)?$", raw_54):
+                        if b54_cur:
+                            b54_docs.append(b54_cur)
+                            b54_cur = []
+                        continue
+                    if re.match(r"^\s*\.\.\.\s*(?:#.*)?$", raw_54):
+                        if b54_cur:
+                            b54_docs.append(b54_cur)
+                            b54_cur = []
+                        continue
+                    b54_cur.append((idx_54, raw_54))
+                if b54_cur:
+                    b54_docs.append(b54_cur)
+
+                def _b54_unquote(raw_v: str) -> str:
+                    s = raw_v.strip()
+                    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+                        return s[1:-1].strip()
+                    return s
+
+                def _b54_is_null_sentinel(raw_v: str) -> bool:
+                    sv = _b54_unquote(raw_v).lower()
+                    return sv in {"", "null", "~", "none", "false", "true"}
+
+                def _b54_parse_bool(raw_v: str) -> Optional[bool]:
+                    lv = _b54_unquote(raw_v).lower()
+                    if lv == "true":
+                        return True
+                    if lv == "false":
+                        return False
+                    return None
+
+                def _b54_parse_int(raw_v: str) -> Optional[int]:
+                    sv = _b54_unquote(raw_v)
+                    if re.match(r"^-?\d+$", sv):
+                        return int(sv)
+                    return None
+
+                _W3S_DISTINCTIVE_KEYS = frozenset({
+                    "slashing-protection-enabled",
+                    "slashing-protection-db-url",
+                    "slashing-protection-pruning-enabled",
+                    "tls-allow-any-client",
+                    "tls-known-clients-file",
+                    "key-manager-backend",
+                    "allow-raw-blind-signing",
+                })
+                _MS_DISTINCTIVE_KEYS = frozenset({
+                    "require_bip388_wallet_policy_registration",
+                    "min_recovery_timelock_blocks",
+                    "bip48_derivation_template",
+                    "forbid_taproot_keypath",
+                })
+
+                for b54_doc in b54_docs:
+                    # RT-B54-L1-H9: Strip YAML block scalar (`|` / `>`) body lines before parsing!
+                    b54_clean: List[Tuple[int, str]] = []
+                    in_bs54 = False
+                    bs54_ind = -1
+                    for ln_d, raw_d in b54_doc:
+                        if in_bs54:
+                            if not raw_d.strip():
+                                continue
+                            cur_ind = len(raw_d) - len(raw_d.lstrip(" "))
+                            if cur_ind > bs54_ind:
+                                continue
+                            in_bs54 = False
+                            bs54_ind = -1
+                        st_d = _strip_line_comment(raw_d)
+                        if not st_d.strip():
+                            continue
+                        b54_clean.append((ln_d, st_d))
+                        if re.search(r":\s*[|>][+-]?\d*\s*$", st_d):
+                            in_bs54 = True
+                            bs54_ind = len(st_d) - len(st_d.lstrip(" "))
+                    if not b54_clean:
+                        continue
+                    b54_first_ln = b54_clean[0][0]
+                    b54_evs = iter_yaml_key_path_events(b54_clean)
+                    b54_kind = ""
+                    b54_kind_ln = b54_first_ln
+                    b54_all_keys = set()
+                    # RT-B54-L1-C5, L2-C4, L2-M1: Synthesize exact indentation-scoped events for implicit-null
+                    # leaf lines (`key:` with no value and no deeper child block) AND track list-key definitions!
+                    b54_null_stack: List[Tuple[int, Tuple[str, ...]]] = []
+                    b54_synth_nulls: List[Tuple[int, Tuple[str, ...], str, bool]] = []
+                    b54_list_key_defs: Dict[str, List[int]] = {}
+                    for idx_c, (ln_c, st_c) in enumerate(b54_clean):
+                        st_s = st_c.strip()
+                        # Track duplicate list keys inside root flow-maps (`{"http-host-allowlist": [...], ...}`)
+                        if st_s.startswith("{"):
+                            for m_flk in re.finditer(
+                                r'(?:[{,])\s*["\']?(http-host-allowlist|http-cors-origins)["\']?\s*:',
+                                st_s,
+                                re.IGNORECASE,
+                            ):
+                                b54_list_key_defs.setdefault(m_flk.group(1).lower(), []).append(ln_c)
+                        m_kv_c = _YAML_KEY_VAL_RE.match(st_c)
+                        if not m_kv_c:
+                            continue
+                        cur_i = len(m_kv_c.group(1).expandtabs(2))
+                        while b54_null_stack and b54_null_stack[-1][0] >= cur_i:
+                            b54_null_stack.pop()
+                        raw_k_c = m_kv_c.group(3) if m_kv_c.group(3) is not None else m_kv_c.group(4)
+                        k_segs_c = tuple(s.strip().lower() for s in raw_k_c.split(".") if s.strip())
+                        if not k_segs_c:
+                            continue
+                        val_c = m_kv_c.group(5).strip()
+                        full_p_c = tuple(seg for _, segs in b54_null_stack for seg in segs) + k_segs_c
+                        if full_p_c[-1] in {"http-host-allowlist", "http-cors-origins"} and len(full_p_c) == 1:
+                            b54_list_key_defs.setdefault(full_p_c[-1], []).append(ln_c)
+                        if not val_c:
+                            has_child = False
+                            if idx_c + 1 < len(b54_clean):
+                                nxt_s = b54_clean[idx_c + 1][1]
+                                nxt_i = len(nxt_s.expandtabs(2)) - len(nxt_s.expandtabs(2).lstrip(" "))
+                                if nxt_i > cur_i or (nxt_i == cur_i and nxt_s.lstrip(" \t").startswith("-")):
+                                    has_child = True
+                            if has_child:
+                                b54_null_stack.append((cur_i, k_segs_c))
+                            else:
+                                b54_synth_nulls.append((ln_c, full_p_c, "", False))
+                                b54_all_keys.add(full_p_c[-1])
+                    if b54_synth_nulls:
+                        b54_evs = sorted(b54_evs + b54_synth_nulls, key=lambda e: e[0])
+
+                    for ev_ln, ev_path, ev_val, _ev_it in b54_evs:
+                        ep_l = tuple(p.lower() for p in ev_path)
+                        if ep_l:
+                            b54_all_keys.add(ep_l[-1])
+                        if ep_l == ("kind",):
+                            b54_kind = _b54_unquote(ev_val).lower()
+                            b54_kind_ln = ev_ln
+
+                    # 2. Bitcoin Miniscript Vault Policy YAML
+                    is_miniscript_doc = (
+                        b54_kind == "bitcoinminiscriptvaultpolicy"
+                        or bool(b54_all_keys.intersection(_MS_DISTINCTIVE_KEYS))
+                    )
+                    if is_miniscript_doc:
+                        ms_strict_spec = (b54_kind == "bitcoinminiscriptvaultpolicy")
+                        ms_seen_keys: Dict[str, int] = {}
+                        ms_wrapper_ok = False
+                        ms_wrapper_seen = False
+                        ms_forbid_tr_ok = False
+                        ms_forbid_tr_flagged = False
+                        ms_bip388_ok = False
+                        ms_bip388_flagged = False
+                        ms_hardened_ok = False
+                        ms_hardened_flagged = False
+                        ms_bip48_seen = False
+                        ms_quorum_ok = False
+                        ms_quorum_val: Optional[int] = None
+                        ms_quorum_flagged = False
+                        ms_total_signers_val: Optional[Tuple[int, int]] = None
+                        ms_vendors_ok = False
+                        ms_vendors_flagged = False
+                        ms_csv_ok = False
+                        ms_csv_flagged = False
+                        ms_timelock_ok = False
+                        ms_timelock_val: Optional[int] = None
+                        ms_timelock_flagged = False
+                        ms_max_timelock_val: Optional[Tuple[int, Optional[int], str]] = None
+                        ms_reuse_ok = False
+                        ms_reuse_flagged = False
+
+                        for ev_ln, ev_path, ev_val, _ev_it in b54_evs:
+                            ep_l = tuple(p.lower() for p in ev_path)
+                            if not ep_l or ep_l[0] == "metadata":
+                                continue
+                            # RT-B54-L1-C7: When kind == BitcoinMiniscriptVaultPolicy, accept ONLY `spec.<key>` (never sibling `notes:`!)
+                            if ms_strict_spec:
+                                if len(ep_l) != 2 or ep_l[0] != "spec":
+                                    continue
+                            k_leaf = ep_l[-1]
+                            if k_leaf in ms_seen_keys:
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="CRITICAL",
+                                        standard="BIP-380 Miniscript Parser-Differential Defense / Plan B Wave B5.4",
+                                        location=f"{rel}:{ev_ln}",
+                                        summary=f"BitcoinMiniscriptVaultPolicy contains duplicate YAML key `{k_leaf}` (lines {ms_seen_keys[k_leaf]} and {ev_ln}).",
+                                        remediation="Remove duplicate YAML keys (`btc_miniscript_vault_policy.yaml`).",
+                                        matched_token="btc-miniscript-weak-timelock-or-policy",
+                                    )
+                                )
+                            ms_seen_keys[k_leaf] = ev_ln
+                            val_s = _b54_unquote(ev_val)
+                            val_b = _b54_parse_bool(ev_val)
+                            val_i = _b54_parse_int(ev_val)
+
+                            if k_leaf == "descriptor_wrapper":
+                                ms_wrapper_seen = True
+                                wu = val_s.lower()
+                                if wu in {"wsh", "p2mr"}:
+                                    ms_wrapper_ok = True
+                                elif wu in {"tr", "taproot"}:
+                                    ms_wrapper_ok = False
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="Google QAI arXiv:2603.28846 / BIP-380 Miniscript / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Bitcoin Miniscript vault uses Taproot `descriptor_wrapper: {val_s}` exposing x-only pubkey on-chain.",
+                                            remediation="Use hash-hidden `descriptor_wrapper: \"wsh\"` (or BIP-360 `p2mr`) (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-taproot-keypath-exposed",
+                                        )
+                                    )
+                                else:
+                                    ms_wrapper_ok = False
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="CRITICAL",
+                                            standard="BIP-380 Miniscript Cold Vault / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Bitcoin Miniscript vault uses unsafe or invalid `descriptor_wrapper: {val_s}` (requires `wsh` or `p2mr`).",
+                                            remediation="Set `descriptor_wrapper: \"wsh\"` (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-weak-timelock-or-policy",
+                                        )
+                                    )
+                            elif k_leaf == "forbid_taproot_keypath":
+                                if val_b is True:
+                                    ms_forbid_tr_ok = True
+                                else:
+                                    ms_forbid_tr_ok = False
+                                    ms_forbid_tr_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="Google QAI arXiv:2603.28846 / BIP-380 Miniscript / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault policy fails to enforce `forbid_taproot_keypath: true` (got `{ev_val}`).",
+                                            remediation="Set `forbid_taproot_keypath: true` (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-taproot-keypath-exposed",
+                                        )
+                                    )
+                            elif k_leaf == "require_bip388_wallet_policy_registration":
+                                if val_b is True:
+                                    ms_bip388_ok = True
+                                else:
+                                    ms_bip388_ok = False
+                                    ms_bip388_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="BIP-388 Hardware Wallet Policy / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault fails to enforce `require_bip388_wallet_policy_registration: true` (got `{ev_val}`).",
+                                            remediation="Set `require_bip388_wallet_policy_registration: true` (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-weak-timelock-or-policy",
+                                        )
+                                    )
+                            elif k_leaf == "require_hardened_derivation_paths":
+                                if val_b is True:
+                                    ms_hardened_ok = True
+                                else:
+                                    ms_hardened_ok = False
+                                    ms_hardened_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="BIP-32 / BIP-48 Hardened Derivation / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault fails to enforce `require_hardened_derivation_paths: true` (got `{ev_val}`).",
+                                            remediation="Set `require_hardened_derivation_paths: true` (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-unhardened-derivation",
+                                        )
+                                    )
+                            elif k_leaf == "bip48_derivation_template":
+                                ms_bip48_seen = True
+                                m_dp = re.match(r"^m((?:/\d+[hH']?)+)$", val_s)
+                                steps = [s for s in m_dp.group(1).split("/") if s] if m_dp else []
+                                if not steps or any(not s.endswith(("'", "h", "H")) for s in steps):
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="BIP-48 Hardened Derivation / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault `bip48_derivation_template: {val_s}` contains unhardened derivation steps or invalid path.",
+                                            remediation="Set `bip48_derivation_template: \"m/48'/0'/0'/2'\"` (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-unhardened-derivation",
+                                        )
+                                    )
+                            elif k_leaf == "min_active_quorum":
+                                if val_i is not None and val_i >= 2:
+                                    ms_quorum_ok = True
+                                    ms_quorum_val = val_i
+                                else:
+                                    ms_quorum_ok = False
+                                    ms_quorum_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="CRITICAL",
+                                            standard="Institutional Multisig Quorum / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault sets single-key or invalid `min_active_quorum: {ev_val}` (< 2).",
+                                            remediation="Set `min_active_quorum: 2` or higher (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-weak-timelock-or-policy",
+                                        )
+                                    )
+                            elif k_leaf == "min_total_signers":
+                                if val_i is None or val_i < 3:
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="Institutional Multisig Quorum / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault sets insufficient `min_total_signers: {ev_val}` (must be >= 3 and >= min_active_quorum).",
+                                            remediation="Set `min_total_signers: 3` or higher (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-weak-timelock-or-policy",
+                                        )
+                                    )
+                                else:
+                                    ms_total_signers_val = (ev_ln, val_i)
+                            elif k_leaf == "require_distinct_hardware_vendors":
+                                if val_b is True:
+                                    ms_vendors_ok = True
+                                else:
+                                    ms_vendors_ok = False
+                                    ms_vendors_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="Multi-Vendor Hardware Diversity / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault fails to enforce `require_distinct_hardware_vendors: true` (got `{ev_val}`).",
+                                            remediation="Set `require_distinct_hardware_vendors: true` (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-weak-timelock-or-policy",
+                                        )
+                                    )
+                            elif k_leaf == "require_csv_relative_timelock":
+                                if val_b is True:
+                                    ms_csv_ok = True
+                                else:
+                                    ms_csv_ok = False
+                                    ms_csv_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="CRITICAL",
+                                            standard="BIP-68 CSV Recovery Timelock / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault disables `require_csv_relative_timelock` (got `{ev_val}`) — recovery branch lacks CSV delay.",
+                                            remediation="Set `require_csv_relative_timelock: true` and `min_recovery_timelock_blocks: 4320` (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-weak-timelock-or-policy",
+                                        )
+                                    )
+                            elif k_leaf == "min_recovery_timelock_blocks":
+                                if val_i is not None and 4320 <= val_i <= 65535:
+                                    ms_timelock_ok = True
+                                    ms_timelock_val = val_i
+                                else:
+                                    ms_timelock_ok = False
+                                    ms_timelock_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="BIP-68 CSV Recovery Timelock / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault sets insufficient or out-of-range `min_recovery_timelock_blocks: {ev_val}` (must be 4320..65535).",
+                                            remediation="Set `min_recovery_timelock_blocks: 4320` (~30 days minimum) (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-weak-timelock-or-policy",
+                                        )
+                                    )
+                            elif k_leaf == "max_recovery_timelock_blocks":
+                                ms_max_timelock_val = (ev_ln, val_i, ev_val)
+                            elif k_leaf == "forbid_non_standard_miniscript" and val_b is not True:
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="HIGH",
+                                        standard="BIP-380 / Miniscript Standardness / Plan B Wave B5.4",
+                                        location=f"{rel}:{ev_ln}",
+                                        summary=f"Miniscript vault fails to enforce `forbid_non_standard_miniscript: true` (got `{ev_val}`).",
+                                        remediation="Set `forbid_non_standard_miniscript: true` (`btc_miniscript_vault_policy.yaml`).",
+                                        matched_token="btc-miniscript-weak-timelock-or-policy",
+                                    )
+                                )
+                            elif k_leaf == "forbid_address_reuse":
+                                if val_b is True:
+                                    ms_reuse_ok = True
+                                else:
+                                    ms_reuse_ok = False
+                                    ms_reuse_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="Google QAI arXiv:2603.28846 / Zero Address Reuse / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Miniscript vault fails to enforce `forbid_address_reuse: true` (got `{ev_val}`).",
+                                            remediation="Set `forbid_address_reuse: true` (`btc_miniscript_vault_policy.yaml`).",
+                                            matched_token="btc-miniscript-weak-timelock-or-policy",
+                                        )
+                                    )
+
+                        if ms_total_signers_val is not None and ms_quorum_val is not None and ms_total_signers_val[1] < ms_quorum_val:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="Institutional Multisig Quorum / Plan B Wave B5.4",
+                                    location=f"{rel}:{ms_total_signers_val[0]}",
+                                    summary=f"Miniscript vault `min_total_signers` ({ms_total_signers_val[1]}) is below `min_active_quorum` ({ms_quorum_val}).",
+                                    remediation="Ensure `min_total_signers >= min_active_quorum` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-weak-timelock-or-policy",
+                                )
+                            )
+                        if ms_max_timelock_val is not None:
+                            mln, mval, mraw = ms_max_timelock_val
+                            if mval is None or mval > 65535 or (ms_timelock_val is not None and mval < ms_timelock_val):
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="HIGH",
+                                        standard="BIP-68 CSV Recovery Timelock / Plan B Wave B5.4",
+                                        location=f"{rel}:{mln}",
+                                        summary=f"Miniscript vault sets out-of-range `max_recovery_timelock_blocks: {mraw}` (must be <= 65535 and >= min_recovery_timelock_blocks).",
+                                        remediation="Set `max_recovery_timelock_blocks: 52560` (`btc_miniscript_vault_policy.yaml`).",
+                                        matched_token="btc-miniscript-weak-timelock-or-policy",
+                                    )
+                                )
+
+                        # Fail-closed checks for omitted required Miniscript fields
+                        if not ms_wrapper_seen:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="BIP-380 Miniscript Cold Vault / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits explicit `descriptor_wrapper: \"wsh\"`.",
+                                    remediation="Explicitly set `descriptor_wrapper: \"wsh\"` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-weak-timelock-or-policy",
+                                )
+                            )
+                        if not ms_forbid_tr_ok and not ms_forbid_tr_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="Google QAI arXiv:2603.28846 / BIP-380 Miniscript / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits `forbid_taproot_keypath: true`.",
+                                    remediation="Set `forbid_taproot_keypath: true` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-taproot-keypath-exposed",
+                                )
+                            )
+                        if not ms_timelock_ok and not ms_timelock_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="BIP-68 CSV Recovery Timelock / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits `min_recovery_timelock_blocks` (>= 4320 blocks).",
+                                    remediation="Set `min_recovery_timelock_blocks: 4320` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-weak-timelock-or-policy",
+                                )
+                            )
+                        if not ms_quorum_ok and not ms_quorum_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="CRITICAL",
+                                    standard="Institutional Multisig Quorum / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits `min_active_quorum` (>= 2).",
+                                    remediation="Set `min_active_quorum: 2` or higher (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-weak-timelock-or-policy",
+                                )
+                            )
+                        if not ms_bip388_ok and not ms_bip388_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="BIP-388 Hardware Wallet Policy / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits `require_bip388_wallet_policy_registration: true`.",
+                                    remediation="Set `require_bip388_wallet_policy_registration: true` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-weak-timelock-or-policy",
+                                )
+                            )
+                        if not ms_hardened_ok and not ms_hardened_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="BIP-32 / BIP-48 Hardened Derivation / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits `require_hardened_derivation_paths: true`.",
+                                    remediation="Set `require_hardened_derivation_paths: true` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-unhardened-derivation",
+                                )
+                            )
+                        if ms_strict_spec and not ms_bip48_seen:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="BIP-48 Hardened Derivation / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits `bip48_derivation_template`.",
+                                    remediation="Set `bip48_derivation_template: \"m/48'/0'/0'/2'\"` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-unhardened-derivation",
+                                )
+                            )
+                        if not ms_csv_ok and not ms_csv_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="CRITICAL",
+                                    standard="BIP-68 CSV Recovery Timelock / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits `require_csv_relative_timelock: true`.",
+                                    remediation="Set `require_csv_relative_timelock: true` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-weak-timelock-or-policy",
+                                )
+                            )
+                        if not ms_vendors_ok and not ms_vendors_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="Multi-Vendor Hardware Diversity / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits `require_distinct_hardware_vendors: true`.",
+                                    remediation="Set `require_distinct_hardware_vendors: true` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-weak-timelock-or-policy",
+                                )
+                            )
+                        if not ms_reuse_ok and not ms_reuse_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="Zero Address Reuse / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_kind_ln}",
+                                    summary="BitcoinMiniscriptVaultPolicy omits `forbid_address_reuse: true`.",
+                                    remediation="Set `forbid_address_reuse: true` (`btc_miniscript_vault_policy.yaml`).",
+                                    matched_token="btc-miniscript-weak-timelock-or-policy",
+                                )
+                            )
+
+                    # 3. Ethereum Web3Signer Institutional Validator YAML (RT-B54-L1-H3: do NOT trigger on Besu `http-host-allowlist` alone!)
+                    is_web3signer_doc = bool(b54_all_keys.intersection(_W3S_DISTINCTIVE_KEYS)) or (
+                        "tls-keystore-file" in b54_all_keys
+                        and bool(b54_all_keys.intersection({"http-listen-port", "http-listen-host", "http-host-allowlist", "tls-keystore-password-file"}))
+                    )
+                    if is_web3signer_doc:
+                        w3_seen_scalars: Dict[str, int] = {}
+                        w3_slash_ok = False
+                        w3_slash_flagged = False
+                        w3_any_client_false = False
+                        w3_any_client_flagged = False
+                        w3_has_keystore = False
+                        w3_keystore_bad = False
+                        w3_has_known_clients = False
+                        w3_known_clients_bad = False
+                        w3_db_url_seen = False
+
+                        # RT-B54-L2-M1: Flag duplicate list-key headers (http-host-allowlist / http-cors-origins)
+                        for lk_name, lk_lines in b54_list_key_defs.items():
+                            if len(lk_lines) > 1:
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="CRITICAL",
+                                        standard="Web3Signer Parser-Differential Defense / Plan B Wave B5.4",
+                                        location=f"{rel}:{lk_lines[1]}",
+                                        summary=f"Web3Signer YAML contains duplicate key `{lk_name}` (lines {lk_lines[0]} and {lk_lines[1]}).",
+                                        remediation="Remove duplicate keys in Web3Signer configuration (`eth_web3signer_validator_policy.yaml`).",
+                                        matched_token="web3signer-missing-mtls",
+                                    )
+                                )
+
+                        for ev_ln, ev_path, ev_val, ev_is_item in b54_evs:
+                            ep_l = tuple(p.lower() for p in ev_path)
+                            if not ep_l or ep_l[0] == "metadata":
+                                continue
+                            k_leaf = ep_l[-1]
+                            if not ev_is_item and k_leaf not in {"http-host-allowlist", "http-cors-origins"}:
+                                if k_leaf in w3_seen_scalars:
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="CRITICAL",
+                                            standard="Web3Signer Parser-Differential Defense / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Web3Signer YAML contains duplicate key `{k_leaf}` (lines {w3_seen_scalars[k_leaf]} and {ev_ln}).",
+                                            remediation="Remove duplicate keys in Web3Signer configuration (`eth_web3signer_validator_policy.yaml`).",
+                                            matched_token="web3signer-missing-mtls",
+                                        )
+                                    )
+                                w3_seen_scalars[k_leaf] = ev_ln
+                            val_s = _b54_unquote(ev_val)
+                            val_b = _b54_parse_bool(ev_val)
+
+                            if k_leaf == "tls-allow-any-client":
+                                if val_b is False:
+                                    w3_any_client_false = True
+                                else:
+                                    w3_any_client_false = False
+                                    w3_any_client_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="CRITICAL",
+                                            standard="NSA PP-26-4956 Action 2 / Web3Signer mTLS / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Web3Signer enables `tls-allow-any-client: {ev_val}` — any TLS peer can request validator/custody signatures!",
+                                            remediation="Set `tls-allow-any-client: false` and pin client certs in `tls-known-clients-file` (`eth_web3signer_validator_policy.yaml`).",
+                                            matched_token="web3signer-tls-allow-any-client",
+                                        )
+                                    )
+                            elif k_leaf == "slashing-protection-enabled":
+                                if val_b is True:
+                                    w3_slash_ok = True
+                                else:
+                                    w3_slash_ok = False
+                                    w3_slash_flagged = True
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="CRITICAL",
+                                            standard="EIP-3076 Slashing Protection / Web3Signer / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Web3Signer disables `slashing-protection-enabled: {ev_val}` — double-signing slashing risk!",
+                                            remediation="Set `slashing-protection-enabled: true` with TLS-verified PostgreSQL DB (`eth_web3signer_validator_policy.yaml`).",
+                                            matched_token="web3signer-slashing-protection-disabled",
+                                        )
+                                    )
+                            elif k_leaf == "tls-keystore-file":
+                                if _b54_is_null_sentinel(ev_val):
+                                    w3_keystore_bad = True
+                                else:
+                                    w3_has_keystore = True
+                            elif k_leaf == "tls-known-clients-file":
+                                if _b54_is_null_sentinel(ev_val):
+                                    w3_known_clients_bad = True
+                                else:
+                                    w3_has_known_clients = True
+                            elif k_leaf in {"http-listen-host", "metrics-host"}:
+                                # RT-B54-L1-H2: Catch wildcard bind addresses `0.0.0.0`, `::`, `*`
+                                if val_s.lower() in {"0.0.0.0", "::", "[::]", "*", "all"}:
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="Web3Signer Network Exposure Hardening / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Web3Signer binds `{k_leaf}: {val_s}` on all interfaces instead of loopback/private interface.",
+                                            remediation=f"Bind `{k_leaf}: \"127.0.0.1\"` or an isolated mTLS-only interface (`eth_web3signer_validator_policy.yaml`).",
+                                            matched_token="web3signer-wildcard-http-allowlist",
+                                        )
+                                    )
+                            elif k_leaf in {"http-host-allowlist", "http-cors-origins"}:
+                                # RT-B54-L1-H2: Tokenize flow-lists `["all"]`, block items, AND comma-separated `"host,all"`!
+                                raw_toks_str = val_s.strip()
+                                if raw_toks_str.startswith("[") and raw_toks_str.endswith("]"):
+                                    raw_toks_str = raw_toks_str[1:-1]
+                                parts_w3 = [p.strip().strip("\"'").strip().lower() for p in raw_toks_str.split(",") if p.strip()]
+                                if any(p in {"*", "all", "0.0.0.0", "::"} or "*" in p for p in parts_w3):
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="Web3Signer API Hardening / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Web3Signer sets wildcard `{k_leaf}: {val_s}` (DNS rebinding / cross-origin signing risk).",
+                                            remediation=f"Pin explicit internal hostnames/origins in `{k_leaf}` (`eth_web3signer_validator_policy.yaml`).",
+                                            matched_token="web3signer-wildcard-http-allowlist",
+                                        )
+                                    )
+                            elif k_leaf == "slashing-protection-db-url":
+                                w3_db_url_seen = True
+                                # RT-B54-L1-H2, L2-H4: Strict query allowlists for sslmode, ssl, sslfactory, and sslhostnameverifier!
+                                url_for_parse = val_s[5:] if val_s.lower().startswith("jdbc:") else val_s
+                                q_pairs = parse_qsl(urlsplit(url_for_parse).query, keep_blank_values=True)
+                                sslmodes = [v.strip().lower() for k, v in q_pairs if k.strip().lower() == "sslmode"]
+                                ssl_flags = [v.strip().lower() for k, v in q_pairs if k.strip().lower() == "ssl"]
+                                ssl_factories = [v.strip().lower() for k, v in q_pairs if k.strip().lower() == "sslfactory"]
+                                ssl_verifiers = [v.strip().lower() for k, v in q_pairs if k.strip().lower() == "sslhostnameverifier"]
+                                _SAFE_SSL_FLAGS = {"true", "1", "on", "yes"}
+                                _SAFE_SSL_FACTORIES = {
+                                    "org.postgresql.ssl.defaultjavasslfactory",
+                                    "org.postgresql.ssl.libpqfactory",
+                                    "org.postgresql.ssl.singlecertvalidatingfactory",
+                                }
+                                _SAFE_SSL_VERIFIERS = {
+                                    "org.postgresql.ssl.pgjdbchostnameverifier",
+                                }
+                                db_tls_ok = (
+                                    not _b54_is_null_sentinel(ev_val)
+                                    and bool(sslmodes)
+                                    and all(m == "verify-full" for m in sslmodes)
+                                    and all(sf in _SAFE_SSL_FLAGS for sf in ssl_flags)
+                                    and all(fac in _SAFE_SSL_FACTORIES for fac in ssl_factories)
+                                    and all(ver in _SAFE_SSL_VERIFIERS for ver in ssl_verifiers)
+                                )
+                                if not db_tls_ok:
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="HIGH",
+                                            standard="NSA PP-26-4956 Action 2 / Web3Signer DB TLS / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary="Web3Signer `slashing-protection-db-url` lacks strict `sslmode=verify-full` query enforcement (or disables/bypasses TLS verification).",
+                                            remediation="Use strictly `?sslmode=verify-full` without unsafe `ssl`, `sslfactory`, or `sslhostnameverifier` overrides (`eth_web3signer_validator_policy.yaml`).",
+                                            matched_token="web3signer-cleartext-slashing-db",
+                                        )
+                                    )
+                            elif k_leaf == "allow-raw-blind-signing" and val_b is not False:
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="CRITICAL",
+                                        standard="EIP-712 / Web3Signer Blind-Signing Defense / Plan B Wave B5.4",
+                                        location=f"{rel}:{ev_ln}",
+                                        summary=f"Web3Signer fails to enforce `allow-raw-blind-signing: false` (got `{ev_val}`).",
+                                        remediation="Set `allow-raw-blind-signing: false` (`eth_web3signer_validator_policy.yaml`).",
+                                        matched_token="eip712-blind-eth-sign-enabled",
+                                    )
+                                )
+                            elif k_leaf == "key-manager-backend":
+                                km_l = val_s.lower()
+                                if any(bad_km in km_l for bad_km in ("plaintext", "raw-private", "unencrypted", "local-raw")):
+                                    findings.append(
+                                        AuditFinding(
+                                            rule_id="custody-kms-signer-eip712-weak",
+                                            severity="CRITICAL",
+                                            standard="FIPS 140-3 HSM / Web3Signer Key Storage / Plan B Wave B5.4",
+                                            location=f"{rel}:{ev_ln}",
+                                            summary=f"Web3Signer uses unencrypted/plaintext `key-manager-backend: {val_s}`.",
+                                            remediation="Use an external HSM/Vault/Cloud KMS backend (`eth_web3signer_validator_policy.yaml`).",
+                                            matched_token="hsm-key-extractable-enabled",
+                                        )
+                                    )
+
+                        if not w3_has_keystore or w3_keystore_bad or not w3_has_known_clients or w3_known_clients_bad:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="CRITICAL",
+                                    standard="NSA PP-26-4956 Action 2 / Web3Signer mTLS / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_first_ln}",
+                                    summary="Web3Signer configuration lacks valid non-null mutual TLS (`tls-keystore-file` and `tls-known-clients-file`).",
+                                    remediation="Configure `tls-keystore-file`, `tls-known-clients-file`, and `tls-allow-any-client: false` (`eth_web3signer_validator_policy.yaml`).",
+                                    matched_token="web3signer-missing-mtls",
+                                )
+                            )
+                        if not w3_any_client_false and not w3_any_client_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="CRITICAL",
+                                    standard="NSA PP-26-4956 Action 2 / Web3Signer mTLS / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_first_ln}",
+                                    summary="Web3Signer configuration omits explicit `tls-allow-any-client: false`.",
+                                    remediation="Explicitly set `tls-allow-any-client: false` (`eth_web3signer_validator_policy.yaml`).",
+                                    matched_token="web3signer-tls-allow-any-client",
+                                )
+                            )
+                        if not w3_slash_ok and not w3_slash_flagged:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="CRITICAL",
+                                    standard="EIP-3076 Slashing Protection / Web3Signer / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_first_ln}",
+                                    summary="Web3Signer configuration omits explicit `slashing-protection-enabled: true`.",
+                                    remediation="Explicitly set `slashing-protection-enabled: true` (`eth_web3signer_validator_policy.yaml`).",
+                                    matched_token="web3signer-slashing-protection-disabled",
+                                )
+                            )
+                        if w3_slash_ok and not w3_db_url_seen:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="NSA PP-26-4956 Action 2 / Web3Signer DB TLS / Plan B Wave B5.4",
+                                    location=f"{rel}:{b54_first_ln}",
+                                    summary="Web3Signer enables slashing protection without specifying a TLS-verified `slashing-protection-db-url`.",
+                                    remediation="Set `slashing-protection-db-url` with `?sslmode=verify-full` (`eth_web3signer_validator_policy.yaml`).",
+                                    matched_token="web3signer-cleartext-slashing-db",
+                                )
+                            )
+
+            # 4. EIP-712 / Permit2 Signing Guardrail Policy JSON
+            if path.suffix.lower() == ".json":
+                # RT-B54-L1-H5: Anchor marker to JSON property key `:` or exact schema value (0 FPs on unrelated JSON!)
+                _EIP712_POL_KEYS = frozenset({
+                    "require_domain_chain_id",
+                    "require_non_zero_verifying_contract",
+                    "forbid_unlimited_approvals",
+                    "max_permit_deadline_seconds",
+                    "max_permit2_expiration_seconds",
+                    "forbid_blind_eth_sign",
+                    "forbid_set_approval_for_all",
+                    "forbid_delegatecall_typed_data",
+                    "forbid_eip7702_authorization_signing",
+                })
+                _EIP712_POL_MARKER = bool(
+                    re.search(
+                        r'"schema"\s*:\s*"socrateai\.eip712_permit2_signing_policy/v1"|"(?:require_domain_chain_id|forbid_unlimited_approvals|max_permit_deadline_seconds|max_permit2_expiration_seconds|forbid_blind_eth_sign|forbid_set_approval_for_all|forbid_delegatecall_typed_data|forbid_eip7702_authorization_signing)"\s*:',
+                        text,
+                        re.IGNORECASE,
+                    )
+                )
+                if _EIP712_POL_MARKER:
+                    class _B54JsonObj(list):
+                        """Sentinel pair-list preserving duplicate/mixed-case JSON keys fail-closed."""
+
+                    try:
+                        b54_jraw = json.loads(text, object_pairs_hook=_B54JsonObj)
+                    except json.JSONDecodeError as j54_exc:
+                        b54_jraw = None
+                        findings.append(
+                            AuditFinding(
+                                rule_id="custody-kms-signer-eip712-weak",
+                                severity="CRITICAL",
+                                standard="EIP-712 / Permit2 Signing Policy / Plan B Wave B5.4",
+                                location=f"{rel}:{j54_exc.lineno or 1}",
+                                summary=f"Malformed JSON in EIP-712 signing policy (`{j54_exc.msg}`) — failing closed.",
+                                remediation="Fix JSON syntax (`eip712_permit2_signing_policy.json`).",
+                                matched_token="eip712-blind-eth-sign-enabled",
+                            )
+                        )
+
+                    # RT-B54-L1-H5: Recursively extract every nested `_B54JsonObj` policy block (handles wrapped configs cleanly!)
+                    b54_policies: List[Any] = []
+
+                    def _collect_eip712_policies(node: Any, depth: int = 0) -> None:
+                        if depth > 12:
+                            return
+                        if isinstance(node, _B54JsonObj):
+                            keys_l = {str(k).lower() for k, _ in node}
+                            has_schema = any(
+                                str(k).lower() == "schema" and isinstance(v, str) and v.strip().lower() == "socrateai.eip712_permit2_signing_policy/v1"
+                                for k, v in node
+                            )
+                            if has_schema or bool(keys_l.intersection(_EIP712_POL_KEYS)):
+                                b54_policies.append(node)
+                            # RT-B54-L2-H5: Keep recursing so nested override_policy / tenant child objects are also audited!
+                            for _, v_child in node:
+                                _collect_eip712_policies(v_child, depth + 1)
+                        elif isinstance(node, list):
+                            for el in node:
+                                _collect_eip712_policies(el, depth + 1)
+
+                    if b54_jraw is not None:
+                        _collect_eip712_policies(b54_jraw)
+
+                    _E712_ADDR_RE_LOC = re.compile(r"\A0x[0-9a-fA-F]{40}\Z")
+                    _E712_ZERO_LOC = "0x" + ("0" * 40)
+
+                    def _find_json_key_ln(kname: str) -> int:
+                        pat = re.compile(rf'"{re.escape(kname)}"\s*:', re.IGNORECASE)
+                        for idx_j, raw_j in enumerate(all_lines, start=1):
+                            if pat.search(raw_j):
+                                return idx_j
+                        return 1
+
+                    for pol_obj in b54_policies:
+                        seen_keys: Dict[str, Any] = {}
+                        dup_keys: List[str] = []
+                        for k_raw, v_raw in pol_obj:
+                            kl = str(k_raw).lower()
+                            if kl in seen_keys:
+                                dup_keys.append(kl)
+                            seen_keys[kl] = v_raw
+
+                        if dup_keys:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="CRITICAL",
+                                    standard="EIP-712 / Permit2 Parser-Differential Defense / Plan B Wave B5.4",
+                                    location=f"{rel}:{_find_json_key_ln(dup_keys[0])}",
+                                    summary=f"EIP-712 signing policy contains duplicate/case-colliding JSON key(s): {sorted(set(dup_keys))}.",
+                                    remediation="Remove duplicate keys so all policy parsers evaluate identical guardrails (`eip712_permit2_signing_policy.json`).",
+                                    matched_token="eip712-blind-eth-sign-enabled",
+                                )
+                            )
+
+                        # RT-B54-L1-H4: Also enforce `forbid_eip7702_authorization_signing: true`!
+                        _BOOL_REQ_CHECKS = [
+                            ("require_domain_chain_id", "CRITICAL", "eip712-missing-domain-chain-id", "EIP-712 policy must enforce `require_domain_chain_id: true` to stop cross-chain replay."),
+                            ("require_non_zero_verifying_contract", "CRITICAL", "eip712-missing-or-zero-verifying-contract", "EIP-712 policy must enforce `require_non_zero_verifying_contract: true`."),
+                            ("forbid_unlimited_approvals", "CRITICAL", "eip712-unlimited-approval", "EIP-712 policy must enforce `forbid_unlimited_approvals: true` (blocks UINT160/UINT256_MAX drains)."),
+                            ("forbid_blind_eth_sign", "CRITICAL", "eip712-blind-eth-sign-enabled", "EIP-712 policy must enforce `forbid_blind_eth_sign: true` (blocks raw 32-byte blind signing)."),
+                            ("forbid_set_approval_for_all", "HIGH", "eip712-set-approval-for-all", "EIP-712 policy must enforce `forbid_set_approval_for_all: true`."),
+                            ("forbid_delegatecall_typed_data", "CRITICAL", "eip712-delegatecall-operation", "EIP-712 policy must enforce `forbid_delegatecall_typed_data: true`."),
+                            ("forbid_eip7702_authorization_signing", "CRITICAL", "eth-eip7702-delegation-custody-risk", "EIP-712 policy must enforce `forbid_eip7702_authorization_signing: true`."),
+                        ]
+                        for req_k, req_sev, req_tok, req_msg in _BOOL_REQ_CHECKS:
+                            if seen_keys.get(req_k) is not True:
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity=req_sev,
+                                        standard="EIP-712 / Permit2 Signing Policy / Plan B Wave B5.4",
+                                        location=f"{rel}:{_find_json_key_ln(req_k)}",
+                                        summary=f"{req_msg} (got `{seen_keys.get(req_k)!r}`).",
+                                        remediation=f"Set `\"{req_k}\": true` (`eip712_permit2_signing_policy.json`).",
+                                        matched_token=req_tok,
+                                    )
+                                )
+
+                        # RT-B54-L1-M3: Strict integer deadline ceilings (reject floats, bools, zero, negative, oversized!)
+                        for dk, dmax in (("max_permit_deadline_seconds", 86400), ("max_permit2_expiration_seconds", 604800)):
+                            dv = seen_keys.get(dk)
+                            valid_d = (
+                                not isinstance(dv, bool)
+                                and isinstance(dv, int)
+                                and 0 < dv <= dmax
+                            )
+                            if not valid_d:
+                                findings.append(
+                                    AuditFinding(
+                                        rule_id="custody-kms-signer-eip712-weak",
+                                        severity="HIGH",
+                                        standard="EIP-2612 / Permit2 Bounded Deadlines / Plan B Wave B5.4",
+                                        location=f"{rel}:{_find_json_key_ln(dk)}",
+                                        summary=f"EIP-712 policy sets excessive or invalid integer `{dk}: {dv!r}` (must be int in 1..{dmax}).",
+                                        remediation=f"Set `\"{dk}\"` to a short-lived integer `<= {dmax}` (`eip712_permit2_signing_policy.json`).",
+                                        matched_token="eip712-excessive-deadline",
+                                    )
+                                )
+
+                        # Spender allowlist enforcement
+                        sp_req = seen_keys.get("require_spender_allowlist")
+                        sp_list = seen_keys.get("allowed_spenders")
+                        sp_bad = (
+                            sp_req is not True
+                            or not isinstance(sp_list, list)
+                            or len(sp_list) == 0
+                            or any(
+                                not isinstance(addr, str)
+                                or not _E712_ADDR_RE_LOC.match(addr.strip())
+                                or addr.strip().lower() == _E712_ZERO_LOC
+                                for addr in sp_list
+                            )
+                        )
+                        if sp_bad:
+                            findings.append(
+                                AuditFinding(
+                                    rule_id="custody-kms-signer-eip712-weak",
+                                    severity="HIGH",
+                                    standard="EIP-712 / Permit2 Spender Allowlist / Plan B Wave B5.4",
+                                    location=f"{rel}:{_find_json_key_ln('allowed_spenders')}",
+                                    summary="EIP-712 signing policy disables `require_spender_allowlist` or specifies empty/wildcard/invalid `allowed_spenders`.",
+                                    remediation="Set `\"require_spender_allowlist\": true` with explicit non-zero 20-byte contract addresses (`eip712_permit2_signing_policy.json`).",
+                                    matched_token="eip712-untrusted-spender",
+                                )
+                            )
+
+    # REX-002, RT-B33-08, RT-B53-05, RT-B63-H4, Wave B1.4, Wave B2.4, Wave B3.4, Wave B4.4 & Wave B5.4 (RT-B54-L1-C8): Non-suppressible CRITICAL tokens!
     _NON_SUPPRESSIBLE_TOKENS = frozenset({
         "azure-vpn-hardcoded-shared-key",
         "gcp-vpn-hardcoded-shared-secret",
@@ -11826,6 +14287,17 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
         "dex-cleartext-http-issuer",
         "argocd-server-insecure-cleartext",
         "flux-oci-insecure-registry",
+        "cloud-kms-key-exportable",
+        "cloud-kms-wildcard-policy",
+        "btc-miniscript-untimelocked-recovery",
+        "web3signer-tls-allow-any-client",
+        "web3signer-slashing-protection-disabled",
+        "web3signer-missing-mtls",
+        "eip712-blind-eth-sign-enabled",
+        "eip712-missing-domain-chain-id",
+        "eip712-missing-or-zero-verifying-contract",
+        "eip712-unlimited-approval",
+        "eip712-delegatecall-operation",
     })
     active_findings: List[AuditFinding] = []
     suppressed_findings: List[Dict[str, str]] = []

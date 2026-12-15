@@ -1,0 +1,30 @@
+{
+  "proposal_bullets": [
+    "Advances Plan B Round 4 to 104 Total Production Templates (Workstream B5.4 — 14 B5 Templates, `0` B5 self-audit findings, `0` dry-run diffs on clean templates): Ships 4 production-hardened open-source & enterprise signing/custody templates covering Multi-Cloud KMS / CloudHSM Terraform (`cloud_kms_signing_key_policy.tf` for AWS KMS `ECC_NIST_P384` / 30-day deletion window / least-privilege IAM, GCP Cloud KMS `EC_SIGN_P384_SHA384` + `protection_level = \"HSM\"`, and Azure Key Vault `purge_protection_enabled = true`, `soft_delete_retention_days = 90`, `EC-HSM` `P-384`, `exportable = false`), Bitcoin BIP-380/388 Miniscript `wsh()` CSV Timelock Vault Policy (`btc_miniscript_vault_policy.yaml`), Ethereum ConsenSys Web3Signer Institutional Validator & Remote Signer YAML (`eth_web3signer_validator_policy.yaml`), and Institutional EIP-712 / Permit2 / Safe Signing Guardrail Policy JSON (`eip712_permit2_signing_policy.json`).",
+    "Zero-Dependency Offline Cryptographic Signing & Descriptor Auditors (`secp256k1_custody.py` & `cli.py audit-eip712`): Implements `audit_eip712_payload` and `audit_eip712_file` with canonical RFC 8259 JSON hashing (`allow_nan=False`), strict EIP-712 `encodeType` validation rejecting duplicate/case-colliding struct fields and cyclic/malformed `types`, recursive array/nested inspection for unlimited `UINT160_MAX`/`UINT256_MAX` approvals, `DELEGATECALL` (`operation != 0`), untrusted spenders, excessive deadlines, EIP-7702 delegation risks, and embedded secrets; and implements `audit_miniscript_vault_descriptor` with exact BIP-380 GF(32) polymod checksum verification, `frozenset` distinct-signer key propagation across `pk*/multi/sortedmulti/and_*/or_*/andor/thresh`, BIP-68 CSV `older(>=4320)` recovery validation, and fail-closed >256 distinct-path combinatorial overflow protection.",
+    "Fail-Closed Wave B5.4 Multi-Stack Policy Auditor, Shared YAML Parser Hardening & Rule 26 Safe Dry-Run Diffs (`tls_pki_auditor.py`, `standard_matcher.py`, `industry_plan_b.py`): Adds `rule_id=\"custody-kms-signer-eip712-weak\"` with HCL2 `policy = ...` RHS isolation (handling single-line blocks, opening-brace inline expressions, heredocs, quoted JSON strings, and line-wrapped `policy =\\n ...`), top-level IAM statement KV parsing immune to nested `Condition` `Effect = \"Deny\"`, `NotPrincipal` & wildcard ARN (`arn:aws:iam::*:root`) detection, indentation-scoped implicit-null YAML event synthesis, root-level single-line and multiline YAML flow-map parsing in `iter_yaml_key_path_events`, strict Web3Signer PostgreSQL TLS query allowlists (`sslmode=verify-full`, `ssl`, `sslfactory`, `sslhostnameverifier`), recursive nested EIP-712 `override_policy` auditing, `_NON_SUPPRESSIBLE_TOKENS` locking, 23 `standard_matcher.py` aliases (`0` collisions), and Rule 26 dry-run remediation diffs.",
+    "Multi-Layer Verification Gate: Validated via SHA-256-sealed local benchmark suite (`--local-only`, 29 local benchmark suites in `6.99 s`, Wave B5.4 p50 `22.02 ms`, `33` findings / `4` dry-run diffs, `sha256=d77bf4163c39d9fb...`; GCP Spot VM WAN probe skipped in this unauthenticated VM environment), live local Rust `runux-crypto-fw` firewall validation (`deploy/local_validate_firewall.sh`, `11/11` real OpenSSL TLS 1.3 + QUIC drop + UDP IKEv2 probes PASS, `active_conns=0`), `150` Python tests passed (`-W error::SyntaxWarning`; 4 Lean CLI tests skipped & 1 dress-rehearsal Pillar 3 fail-closed check due to absent `lean` binary in VM while 7/8 non-Lean dress-rehearsal pillars PASS), `10/10` Rust `#![no_std]` kernel tests, `10/10` Leak-Resilience Gate (`PASS_LEAK_RESILIENT`), signed Threat-Feed verification (`verified=true`), `4/4` Skill selftests, and 3-Loop Independent Adversarial Red-Team Sign-Off (`APPROVED`, `33/33` findings closed across Loops 1–3b, `0 CRITICAL / 0 HIGH / 0 MEDIUM / 0 LOW`)."
+  ],
+  "patch_templates": [
+    {
+      "path": "patches/industry_plan_b/b5_secp256k1_custody/cloud_kms_signing_key_policy.tf",
+      "standard": "NSA PP-26-4956 / CNSA 2.0 / Chrome 164 / FIPS 140-3 Level 3 Multi-Cloud KMS",
+      "purpose": "Enforces P-384 non-exportable HSM signing keys across AWS KMS (30-day deletion window, least-privilege IAM role), GCP Cloud KMS (`protection_level = \"HSM\"`, 30-day destroy schedule), and Azure Key Vault (`purge_protection_enabled = true`, 90-day soft delete, `EC-HSM` `P-384`, `exportable = false`)."
+    },
+    {
+      "path": "patches/industry_plan_b/b5_secp256k1_custody/btc_miniscript_vault_policy.yaml",
+      "standard": "BIP-380 / BIP-388 / BIP-68 CSV / BIP-360 P2MR / arXiv:2603.28846",
+      "purpose": "Enforces hash-hidden `wsh()` Miniscript cold vaults forbidding Taproot key-path pubkey exposure, requiring BIP-388 registration, hardened `m/48'/0'/0'/2'` derivation, >=2-of-3 distinct-vendor quorum, >=4320-block CSV recovery timelock, and zero address reuse."
+    },
+    {
+      "path": "patches/industry_plan_b/b5_secp256k1_custody/eth_web3signer_validator_policy.yaml",
+      "standard": "NSA PP-26-4956 Action 2 / EIP-3076 Slashing Protection / Web3Signer",
+      "purpose": "Enforces loopback bind, explicit `http-host-allowlist` & `http-cors-origins`, strict mTLS (`tls-allow-any-client: false` + pinned `tls-known-clients-file`), PostgreSQL slashing DB with `?sslmode=verify-full`, external HSM/Vault backend, and `allow-raw-blind-signing: false`."
+    },
+    {
+      "path": "patches/industry_plan_b/b5_secp256k1_custody/eip712_permit2_signing_policy.json",
+      "standard": "EIP-712 / EIP-2612 / Permit2 / Safe v1.4.1+ / EIP-7702 Defense",
+      "purpose": "Enforces mandatory domain `chainId` & non-zero `verifyingContract`, forbids unlimited approvals, blind `eth_sign`, `setApprovalForAll`, `DELEGATECALL`, and EIP-7702 delegation signing, bounds permit/Permit2 expirations, and pins an explicit spender allowlist."
+    }
+  ]
+}

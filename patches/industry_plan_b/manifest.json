@@ -1,5 +1,5 @@
 {
-  "kit_version": "2.24.0-planb-wave-b4-oidc-keycloak-dex-argocd-flux",
+  "kit_version": "2.25.0-planb-wave-b5-kms-miniscript-web3signer-eip712",
   "scope": "Plan B General Industry Quick-Win Non-PQC & Hybrid Protection Suite (Workstreams B1-B6)",
   "epistemic_basis": "OFFICIAL_POLICY (Chrome 164 Mar 15 2027, NSA PP-26-4956, NIST IR 8547, RFC 8784, RFC 8725, RFC 10024, EIP-2537, BIP-360 P2MR)",
   "workstreams": {
@@ -53,8 +53,9 @@
       "Ethereum EIP-4844 / PeerDAS KZG DA & FRI-WHIR PQC Transition Policy JSON"
     ],
     "B3_P1_VPN_IPsec": [
-      "Libreswan RFC 8784 Mandatory PPK",
-      "StrongSwan swanctl.conf RFC 8784 PPK + RFC 9370 ML-KEM-1024",
+      "Libreswan RFC 8784 PPK (permit, then insist)",
+      "StrongSwan 5.9 LTS swanctl.conf RFC 8784 Mandatory PPK (safe default)",
+      "StrongSwan 6.0+ swanctl.conf Hybrid RFC 9370 ML-KEM-1024 + RFC 8784 Mandatory PPK",
       "Rosenpass Post-Quantum Hybrid PSK Sidecar for WireGuard",
       "WireGuard Coordinated PSK Rotator",
       "OpenVPN 2.6+ TLS 1.3 + P-384 + tls-crypt-v2 256-bit PQ Wrap",
@@ -71,11 +72,11 @@
       "Nebula Zero-Trust Overlay Mesh (AES-256-GCM + Revocation Disconnect + Drop Firewall) YAML"
     ],
     "B4_P1_SSH_JWT_SupplyChain": [
-      "Python HS384/HS512/ES384 Guard (RFC 8725 \u00a73.11 header-injection reject)",
-      "Node.js HS384/HS512/ES384 Guard (RFC 8725 \u00a73.11 header-injection reject)",
+      "Python staged ES384/PS384/ML-DSA + single-verifier HS384 Guard (RFC 8725 \u00a73.11 header-injection reject)",
+      "Node.js staged ES384/PS384/ML-DSA + single-verifier HS384 Guard (RFC 8725 \u00a73.11 header-injection reject)",
       "OpenSSH 9.9+/10.0+ ML-KEM-768 Hybrid KEX + P-384 Cert Drop-In",
       "Fail-Closed OIDC / API Gateway ES384/PS384 JWKS Policy YAML",
-      "step-ssh P-384 CA",
+      "step-ssh SSH CA (P-384 or RSA-4096)",
       "Cosign Fail-Closed Dual-Sign Workflow",
       "OpenSSH 9.9+/10.0+ Client PQC Hybrid KEX + StrictHostKeyChecking Drop-In",
       "Git SSH P-384 Commit/Tag Signing & Object Integrity (.gitconfig)",
@@ -96,7 +97,11 @@
       "Institutional Bitcoin BIP-174 / BIP-370 (PSBT v2) Air-Gapped Signing Policy YAML",
       "FIPS 140-3 Level 3 HSM / PKCS#11 Hedged ECDSA & Post-Sign Verify Policy YAML",
       "Institutional Gnosis Safe v1.4.1+ Timelock & EIP-712 Guard Policy JSON",
-      "Institutional Threshold ECDSA / MPC Custody Policy (CGGMP21 / DKLs23) YAML"
+      "Institutional Threshold ECDSA / MPC Custody Policy (CGGMP21 / DKLs23) YAML",
+      "Multi-Cloud KMS / CloudHSM Asymmetric P-384 Non-Exportable Signing Key Policy Terraform (AWS/GCP/Azure)",
+      "Institutional Bitcoin BIP-380/388 Miniscript wsh() CSV Timelock Vault Policy YAML",
+      "Hardened Ethereum Web3Signer Institutional Validator & Remote Signer mTLS/Slashing Policy YAML",
+      "Institutional EIP-712 Typed-Data & Permit2 Signing Guardrail Policy JSON"
     ],
     "B6_P1_CBOM_SIEM_Governance": [
       "Prometheus / Alertmanager CBOM Governance Alert Rules YAML",
@@ -112,7 +117,7 @@
       "Multi-Framework Compliance Control Matrix (NSA PP-26-4956 / NIST IR 8547 / Chrome 164 / DORA / PCI 4.0.1) YAML"
     ]
   },
-  "file_count": 100,
+  "file_count": 105,
   "files": [
     "b1_webpki_proxies/Caddyfile.p384_tls13",
     "b1_webpki_proxies/apache_p384_tls13.conf",
@@ -171,6 +176,7 @@
     "b3_vpn_ipsec/nebula_mesh_p384_overlay.yaml",
     "b3_vpn_ipsec/openvpn_tls13_p384_tls_crypt_v2.conf",
     "b3_vpn_ipsec/rosenpass_wireguard_hybrid.toml",
+    "b3_vpn_ipsec/strongswan6_mlkem_ppk_swanctl.conf",
     "b3_vpn_ipsec/strongswan_rfc8784_ppk_swanctl.conf",
     "b3_vpn_ipsec/tailscale_headscale_ztna_acl.json",
     "b3_vpn_ipsec/wireguard_hardened_psk.conf",
@@ -194,11 +200,15 @@
     "b4_ssh_jwt_supplychain/sshd_pqc_hybrid_p384.conf",
     "b4_ssh_jwt_supplychain/step_ssh_p384_ca.sh",
     "b5_secp256k1_custody/btc_bip360_p2mr_readiness_checklist.yaml",
+    "b5_secp256k1_custody/btc_miniscript_vault_policy.yaml",
     "b5_secp256k1_custody/btc_psbt_airgap_signing_policy.yaml",
     "b5_secp256k1_custody/btc_wsh_multisig_descriptor_policy.yaml",
+    "b5_secp256k1_custody/cloud_kms_signing_key_policy.tf",
+    "b5_secp256k1_custody/eip712_permit2_signing_policy.json",
     "b5_secp256k1_custody/eip7702_delegation_blocklist_policy.yaml",
     "b5_secp256k1_custody/eth_erc4337_commit_reveal_guard.sol",
     "b5_secp256k1_custody/eth_safe_timelock_guard_policy.json",
+    "b5_secp256k1_custody/eth_web3signer_validator_policy.yaml",
     "b5_secp256k1_custody/hsm_pkcs11_hedged_ecdsa_policy.yaml",
     "b5_secp256k1_custody/mpc_threshold_ecdsa_custody_policy.yaml",
     "b5_secp256k1_custody/safe_multisig_commit_reveal_policy.json",

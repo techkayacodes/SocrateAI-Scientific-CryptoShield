@@ -23,8 +23,9 @@ import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from ._optional import require_numpy
 from .bn254_migration import audit_bn254_directory
 from .cbom import build_cyclonedx_cbom
 from .runux_policy import (
@@ -39,7 +40,19 @@ from .secp256k1_custody import audit_secp256k1_custody_file
 from .tls_pki_auditor import audit_config_directory, audit_pem_chain
 
 SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
+# Threshold choice (documented in docs/detectors-and-feed.md):
+#   4.5  -- the TVLA convention (Goodwill et al. 2011); about a 1e-5 two-sided false-positive rate
+#           per single Welch test under normality.  This function runs several tests (order 1,
+#           order 2 and one per crop percentile), so the family-wise rate is higher, and real
+#           timings are not normal.  Use it for synthetic or carefully interleaved data.
+#   10.0 -- the dudect reference implementation's "definitely not constant time" level
+#           (ePrint 2016/1123 code, t_threshold_moderate).  Recommended for CI gates fed with
+#           real wall-clock measurements; it is the default of ``dudect_measure_and_test``.
 DUDECT_DEFAULT_T_THRESHOLD = 4.5
+DUDECT_STRICT_T_THRESHOLD = 10.0
+# dudect-style crop percentiles: p_i = 1 - 0.5 ** (10 * (i + 1) / N), N = 10
+# -> 0.5, 0.75, 0.875, ..., 0.999 of the POOLED distribution (upper tail cropped only).
+DUDECT_CROP_PERCENTILES = tuple(1.0 - 0.5 ** (10.0 * (i + 1) / 10.0) for i in range(10))
 MIN_TIMING_SAMPLES = 10
 
 _PEM_DISCOVERY_EXTS = {".pem", ".crt", ".cer"}
@@ -53,7 +66,7 @@ _LOCATION_LINE_RE = re.compile(r"^(.*):([0-9]+)$")
 # ---------------------------------------------------------------------------
 
 def _validate_timing_trace(seq: Sequence[Any], label: str) -> Any:
-    import numpy as np
+    np = require_numpy("socrate_crypto.mini_cirg (Dudect/telemetry statistics)")
 
     if isinstance(seq, (str, bytes)) or not hasattr(seq, "__len__"):
         raise ValueError(f"{label} must be a 1-D numeric sequence")
@@ -73,7 +86,7 @@ def _validate_timing_trace(seq: Sequence[Any], label: str) -> Any:
 
 def _welch_t_normalized(xa: Any, xb: Any, threshold: float) -> Tuple[float, bool, bool]:
     """Compute Welch's two-sample t-statistic on pre-scaled 1-D arrays with fail-closed zero-variance handling."""
-    import numpy as np
+    np = require_numpy("socrate_crypto.mini_cirg (Dudect/telemetry statistics)")
 
     mean_xa = float(np.mean(xa))
     mean_xb = float(np.mean(xb))
@@ -110,11 +123,17 @@ def detect_timing_leakage_welch(
     Computes:
       1. Order-1 Welch t-test on raw shifted/scaled traces.
       2. Order-2 centered-variance Welch t-test (`(x - mean)^2`) to detect equal-mean variance leaks.
-      3. Quantile-cropped (top/bottom 5% trimmed when `n >= 40`) Order-1 Welch t-test to defeat OS tail noise.
+      3. dudect-style cropped Order-1 Welch t-tests (when `n >= 40`): upper tail cropped at each
+         of ``DUDECT_CROP_PERCENTILES`` of the POOLED samples, the same cut for both classes.
+
+    The statistics are only as good as the measurements: collect them with
+    ``measure_interleaved`` (random per-measurement class interleaving).  Two block-collected
+    traces (all of class A, then all of class B) confound the class with drift, frequency
+    scaling and cache state, and flag even ``hmac.compare_digest``.
     """
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold <= 0.0:
         raise ValueError("threshold must be a finite positive number")
-    import numpy as np
+    np = require_numpy("socrate_crypto.mini_cirg (Dudect/telemetry statistics)")
 
     arr_a = _validate_timing_trace(class_a_ns, "class_a_ns")
     arr_b = _validate_timing_trace(class_b_ns, "class_b_ns")
@@ -145,15 +164,26 @@ def detect_timing_leakage_welch(
     zb = (sb - mean_sb) ** 2
     t2, order2_leak, infinite_t2 = _welch_t_normalized(za, zb, threshold)
 
-    # 3. Dudect quantile-cropped Order-1 Welch t-test (top/bottom 5% trimmed when n >= 40)
+    # 3. dudect-style upper-tail cropping at POOLED percentiles: for each threshold computed on the
+    #    pooled samples, keep only measurements below it in BOTH classes and rerun Order-1 Welch.
+    #    A single common threshold (not per-class two-sided trimming) keeps a rare slow path in one
+    #    class visible: it shifts that class's share of samples near the cut.  Report the max |t|.
+    tc, cropped_leak, infinite_tc = 0.0, False, False
+    crop_details: List[Dict[str, Any]] = []
     if sa.size >= 40 and sb.size >= 40:
-        k_a = max(1, int(0.05 * sa.size))
-        k_b = max(1, int(0.05 * sb.size))
-        crop_a = np.sort(sa)[k_a:-k_a]
-        crop_b = np.sort(sb)[k_b:-k_b]
-        tc, cropped_leak, infinite_tc = _welch_t_normalized(crop_a, crop_b, threshold)
-    else:
-        tc, cropped_leak, infinite_tc = 0.0, False, False
+        pooled = np.concatenate([sa, sb])
+        for pct in DUDECT_CROP_PERCENTILES:
+            cut = float(np.quantile(pooled, pct))
+            crop_a = sa[sa <= cut]
+            crop_b = sb[sb <= cut]
+            if crop_a.size < MIN_TIMING_SAMPLES or crop_b.size < MIN_TIMING_SAMPLES:
+                continue
+            t_k, leak_k, inf_k = _welch_t_normalized(crop_a, crop_b, threshold)
+            crop_details.append({"percentile": round(pct, 6), "t": round(t_k, 4)})
+            if abs(t_k) > abs(tc) or (leak_k and not cropped_leak):
+                tc = t_k
+            cropped_leak = cropped_leak or leak_k
+            infinite_tc = infinite_tc or inf_k
 
     has_order1_any = bool(order1_leak or cropped_leak)
     if not (has_order1_any or order2_leak):
@@ -185,12 +215,70 @@ def detect_timing_leakage_welch(
         "order2_leak_detected": bool(order2_leak),
         "cropped_t_statistic": round(tc, 4),
         "cropped_leak_detected": bool(cropped_leak),
+        "cropping": "dudect-style upper-tail crop at pooled percentiles",
+        "cropped_tests": crop_details,
         "leak_order": leak_order,
         "infinite_t_zero_variance": infinite_t,
         "threshold": float(threshold),
         "leak_detected": leak_detected,
         "verdict": "FAIL_TIMING_LEAK" if leak_detected else "PASS_CONSTANT_TIME",
     }
+
+
+def measure_interleaved(
+    fn: Callable[[Any], Any],
+    make_input_a: Callable[[], Any],
+    make_input_b: Callable[[], Any],
+    n_measurements: int,
+    *,
+    seed: Optional[int] = None,
+    warmup: int = 100,
+    timer: Optional[Callable[[], int]] = None,
+) -> Tuple[List[float], List[float]]:
+    """dudect measurement harness: random class per measurement, inputs prepared before timing.
+
+    1. Draw a class (A or B) uniformly at random for each of ``n_measurements`` slots.
+    2. Prepare every input BEFORE timing (input generation never falls inside the timed region).
+    3. Run ``warmup`` untimed calls, then time ``fn(input)`` slot by slot in the random order.
+
+    Interleaving makes slow drift (thermal/frequency scaling, background load) hit both classes
+    equally, which block collection does not.  Pure stdlib; ``seed`` only fixes the class order.
+    """
+    import random
+    import time
+
+    if isinstance(n_measurements, bool) or not isinstance(n_measurements, int) or n_measurements < 2 * MIN_TIMING_SAMPLES:
+        raise ValueError(f"n_measurements must be an int >= {2 * MIN_TIMING_SAMPLES}")
+    clock = timer or time.perf_counter_ns
+    rng = random.Random(seed) if seed is not None else random.SystemRandom()
+    classes = [rng.getrandbits(1) for _ in range(n_measurements)]
+    inputs = [make_input_b() if c else make_input_a() for c in classes]
+    for i in range(min(warmup, n_measurements)):
+        fn(inputs[i])
+    out_a: List[float] = []
+    out_b: List[float] = []
+    for c, x in zip(classes, inputs):
+        t0 = clock()
+        fn(x)
+        dt = clock() - t0
+        (out_b if c else out_a).append(float(dt))
+    return out_a, out_b
+
+
+def dudect_measure_and_test(
+    fn: Callable[[Any], Any],
+    make_input_a: Callable[[], Any],
+    make_input_b: Callable[[], Any],
+    n_measurements: int = 20000,
+    *,
+    threshold: float = DUDECT_STRICT_T_THRESHOLD,
+    seed: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Interleaved measurement + ``detect_timing_leakage_welch`` at the strict dudect threshold."""
+    a, b = measure_interleaved(fn, make_input_a, make_input_b, n_measurements, seed=seed)
+    res = detect_timing_leakage_welch(a, b, threshold=threshold)
+    res["measurement"] = "random-interleaved (dudect harness)"
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +557,7 @@ def run_autoevolve_negative_controls(inject_blinding_fault: bool = False) -> Dic
         })
 
         # Control 5: Dudect Welch's t-test detects 50ns leak & passes constant-time null
-        import numpy as np
+        np = require_numpy("socrate_crypto.mini_cirg (Dudect/telemetry statistics)")
 
         rng = np.random.default_rng(20261208)
         base_a = rng.normal(1000.0, 5.0, size=200)
@@ -726,14 +814,35 @@ def _verify_lean_dir_zero_sorry(lean_dir: Path) -> Dict[str, Any]:
     lean_bin = shutil.which("lean") or str(Path.home() / ".elan/bin/lean")
     if not Path(lean_bin).exists():
         return {"passed": False, "reason": "lean binary not installed (fail-closed)", "files_checked": 0}
+    # Lean runs with cwd=lean_dir so elan picks up the repo's ./lean-toolchain pin.
+    # Resolve the toolchain once up front: when elan has to fetch the pinned toolchain lazily, its
+    # download/progress output must not be mixed into (and fail) the first proof check.
+    try:
+        warm = subprocess.run([lean_bin, "--version"], cwd=root_resolved, capture_output=True, text=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"passed": False, "reason": f"lean toolchain not usable (fail-closed): {exc}", "files_checked": 0}
+    if warm.returncode != 0:
+        return {
+            "passed": False,
+            "reason": "lean toolchain not usable (fail-closed)",
+            "files_checked": 0,
+            "lean_diagnostics": (warm.stdout + warm.stderr)[-2000:],
+        }
     for lf in lean_files:
         src_no_comments = _strip_lean_comments(lf.read_text(encoding="utf-8", errors="ignore"))
         if _LEAN_CUSTOM_AXIOM_RE.search(src_no_comments):
             return {"passed": False, "reason": f"Forbidden custom `axiom` declaration in {lf.name}", "files_checked": len(lean_files)}
-        proc = subprocess.run([lean_bin, str(lf)], capture_output=True, text=True)
+        proc = subprocess.run([lean_bin, str(lf.resolve())], cwd=root_resolved, capture_output=True, text=True)
         out = proc.stdout + proc.stderr
         if proc.returncode != 0 or "sorryAx" in out or "Classical.choice" in out or "warning:" in out:
-            return {"passed": False, "reason": f"Lean check failed on {lf.name}", "files_checked": len(lean_files)}
+            diag = [ln for ln in out.splitlines() if "error" in ln or "warning:" in ln or "sorryAx" in ln or "Classical.choice" in ln]
+            return {
+                "passed": False,
+                "reason": f"Lean check failed on {lf.name}",
+                "files_checked": len(lean_files),
+                "lean_returncode": proc.returncode,
+                "lean_diagnostics": "\n".join(diag[:20])[:4000] or out[-4000:],
+            }
         for m in _LEAN_AXIOMS_LINE_RE.finditer(out):
             used = {tok.strip() for tok in m.group(1).split(",") if tok.strip()}
             disallowed = sorted(used - _LEAN_ALLOWED_AXIOMS)

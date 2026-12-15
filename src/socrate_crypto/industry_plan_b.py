@@ -9,8 +9,8 @@ Plan B Priority Workstreams:
   - B1 [P0] WebPKI & Reverse-Proxy / K8s Ingress (Caddy, HAProxy, Envoy, Apache, K8s ConfigMap + cert-manager)
   - B2 [P0] BN254 -> EIP-2537 BLS12-381 (gnark Go template) & Hash-Based STARK adapter
   - B3 [P1] Enterprise VPN & IPsec HNDL Shield (Libreswan RFC 8784 PPK + WireGuard coordinated PSK rotator)
-  - B4 [P1] SSH, JWT/OIDC & Supply-Chain Signing (Python & Node.js fail-closed ES384/HS384/HS512 guards,
-            step-ssh P-384 short-lived certs, Cosign fail-closed dual-sign workflow)
+  - B4 [P1] SSH, JWT/OIDC & Supply-Chain Signing (Python & Node.js fail-closed staged ES384 -> PS384 -> ML-DSA
+            guards with single-verifier-only HS384/HS512, step-ssh short-lived certs, Cosign dual-sign workflow)
   - B5 [P1] secp256k1 Custody Zero-Hardfork Migration Runbook (Day-1 sweep + Safe/EIP-7702 vault plan)
 """
 
@@ -25,6 +25,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .enterprise_estate_rules import ENTERPRISE_RULE_WORKSTREAMS
 from .bn254_migration import audit_bn254_directory
 from .secp256k1_custody import audit_secp256k1_custody_file, audit_secp256k1_custody_manifest
 from .standard_matcher import (
@@ -47,9 +48,14 @@ from .tls_pki_auditor import (
 # Workstream B1 [P0]: General Industry WebPKI / Reverse-Proxy / K8s Templates
 # ---------------------------------------------------------------------------
 
-CADDY_P384_TLS13_CADDYFILE = """# Plan B [P0.1] — Caddy v2 Hardened P-384 + TLS 1.3 Configuration
-# Complies with Google Chrome 164 (Mar 15, 2027 P-256 CA cutoff) & NSA PP-26-4956 interim guidance.
-# Let's Encrypt automatically chains P-384 leaf requests onto E5/E6 (P-384) -> ISRG Root X2/X1.
+CADDY_P384_TLS13_CADDYFILE = """# Plan B [P0.1] — Caddy v2 TLS 1.3 + RFC 10024 Hybrid Key Exchange (compatible profile)
+# Key exchange: X25519MLKEM768 is offered FIRST; x25519/secp384r1/secp256r1 stay as fallbacks for clients
+# without ML-KEM. Version gate: `x25519mlkem768` needs a Caddy release built with Go >= 1.24 (`caddy version`);
+# validate with `caddy validate --config Caddyfile` before reloading.
+# TLS 1.2 stays enabled as a fallback (Caddy's TLS 1.2 defaults are ECDHE + AEAD suites).
+# Strict TLS 1.3-only variant: `protocols tls1.3`, once client telemetry shows no TLS 1.2 handshakes.
+# Certificate key: P-384 satisfies Chrome 164 / CNSA 1.0 but does NOT mitigate a structural ECDLP advance.
+# Non-ECC WebPKI hedge: replace the key_type value below with `rsa4096`.
 {
     key_type p384
     cert_issuer acme {
@@ -60,22 +66,41 @@ CADDY_P384_TLS13_CADDYFILE = """# Plan B [P0.1] — Caddy v2 Hardened P-384 + TL
 
 app.example.com {
     tls {
-        protocols tls1.3
-        curves x25519mlkem768 secp384r1 secp521r1
+        protocols tls1.2 tls1.3
+        curves x25519mlkem768 x25519 secp384r1 secp256r1
     }
     header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
     reverse_proxy 127.0.0.1:8080
 }
 """
 
-HAPROXY_P384_TLS13_CFG = """# Plan B [P0.1] — HAProxy 3.x Hardened TLS 1.3 + P-384 / RFC 10024 Hybrid Profile
+HAPROXY_P384_TLS13_CFG = """# Plan B [P0.1] — HAProxy 2.6+ TLS 1.3 + RFC 10024 Hybrid Key Exchange (compatible profile)
+# Key exchange: X25519MLKEM768 is offered FIRST; X25519/secp384r1/prime256v1 stay as fallbacks.
+# Version gates (`.if` blocks, HAProxy >= 2.6): X25519MLKEM768 is only set when HAProxy runs on OpenSSL >= 3.5, because
+# an unknown group name is a fatal load error (even with the `?` prefix) on OpenSSL 3.0, e.g. Ubuntu 24.04 / RHEL 9.
+# `ssl-default-server-curves` (backend side) only exists in HAProxy >= 3.0; HAProxy 2.8 LTS rejects the keyword.
+# Check what you run with `haproxy -vv | grep -i openssl`, then validate with `haproxy -c -f /etc/haproxy/haproxy.cfg`.
+# TLS 1.2 stays enabled with forward-secret AEAD suites only (ECDHE + AES-GCM / ChaCha20-Poly1305).
+# Strict TLS 1.3-only variant: `ssl-min-ver TLSv1.3`, once client telemetry shows no TLS 1.2 handshakes.
 global
-    ssl-default-bind-options ssl-min-ver TLSv1.3 no-tls-tickets
+    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
+    ssl-default-bind-ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
     ssl-default-bind-ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
-    ssl-default-bind-curves X25519MLKEM768:secp384r1:secp521r1
-    ssl-default-server-options ssl-min-ver TLSv1.3 no-tls-tickets
+    .if openssl_version_atleast(3.5.0)
+        ssl-default-bind-curves X25519MLKEM768:X25519:secp384r1:prime256v1
+    .else
+        ssl-default-bind-curves X25519:secp384r1:prime256v1
+    .endif
+    ssl-default-server-options ssl-min-ver TLSv1.2 no-tls-tickets
+    ssl-default-server-ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
     ssl-default-server-ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
-    ssl-default-server-curves X25519MLKEM768:secp384r1:secp521r1
+    .if version_atleast(3.0)
+        .if openssl_version_atleast(3.5.0)
+            ssl-default-server-curves X25519MLKEM768:X25519:secp384r1:prime256v1
+        .else
+            ssl-default-server-curves X25519:secp384r1:prime256v1
+        .endif
+    .endif
 
 defaults
     mode http
@@ -84,7 +109,8 @@ defaults
     timeout server  30s
 
 frontend https_in
-    # Certificate bundle MUST be signed by a P-384 or RSA>=3072 CA (Chrome 164 Mar 15, 2027)
+    # Certificate: RSA >= 3072 is the non-ECC WebPKI hedge; P-384 meets Chrome 164 / CNSA 1.0 but does not
+    # mitigate a structural ECDLP advance.
     bind *:443 ssl crt /etc/haproxy/certs/p384_fullchain.pem alpn h2,http/1.1
     http-response set-header Strict-Transport-Security "max-age=63072000; includeSubDomains"
     default_backend app_servers
@@ -93,7 +119,13 @@ backend app_servers
     server app1 127.0.0.1:8080 check
 """
 
-ENVOY_P384_TLS13_YAML = """# Plan B [P0.1] — Envoy Proxy Hardened TLS 1.3 + P-384 / RFC 10024 Hybrid Listener
+ENVOY_P384_TLS13_YAML = """# Plan B [P0.1] — Envoy Proxy TLS 1.3 + RFC 10024 Hybrid Key Exchange Listener (compatible profile)
+# Key exchange: X25519MLKEM768 is offered FIRST; X25519/P-384/P-256 stay as fallbacks.
+# Version gate: the X25519MLKEM768 curve name needs an Envoy release whose BoringSSL supports it
+# (check your Envoy release notes; validate with `envoy --mode validate -c envoy.yaml`).
+# TLS 1.2 stays enabled with forward-secret AEAD suites only (`cipher_suites` applies to TLS <= 1.2).
+# Strict TLS 1.3-only variant: tls_minimum_protocol_version: TLSv1_3.
+# Certificate: RSA >= 3072 is the non-ECC WebPKI hedge; P-384 meets Chrome 164 / CNSA 1.0 only.
 static_resources:
   listeners:
     - name: https_p384_tls13
@@ -108,12 +140,18 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
               common_tls_context:
                 tls_params:
-                  tls_minimum_protocol_version: TLSv1_3
+                  tls_minimum_protocol_version: TLSv1_2
                   tls_maximum_protocol_version: TLSv1_3
+                  cipher_suites:
+                    - ECDHE-ECDSA-AES256-GCM-SHA384
+                    - ECDHE-RSA-AES256-GCM-SHA384
+                    - ECDHE-ECDSA-CHACHA20-POLY1305
+                    - ECDHE-RSA-CHACHA20-POLY1305
                   ecdh_curves:
                     - X25519MLKEM768
+                    - X25519
                     - P-384
-                    - P-521
+                    - P-256
                 tls_certificates:
                   - certificate_chain:
                       filename: /etc/envoy/certs/p384_fullchain.pem
@@ -151,16 +189,23 @@ static_resources:
                       port_value: 8080
 """
 
-APACHE_P384_TLS13_CONF = """# Plan B [P0.1] — Apache HTTPD 2.4+ Hardened TLS 1.3 + P-384 / RFC 10024 Hybrid VHost
+APACHE_P384_TLS13_CONF = """# Plan B [P0.1] — Apache HTTPD 2.4+ TLS 1.3 + RFC 10024 Hybrid Key Exchange VHost (compatible profile)
+# Key exchange: X25519MLKEM768 is offered FIRST; X25519/secp384r1/prime256v1 stay as fallbacks.
+# Version gate: X25519MLKEM768 needs mod_ssl linked against OpenSSL >= 3.5 (mod_ssl logs the library version
+# at startup); validate with `apachectl configtest`.
+# TLS 1.2 stays enabled with forward-secret AEAD suites only. Strict TLS 1.3-only variant:
+# `SSLProtocol -all +TLSv1.3`, once client telemetry shows no TLS 1.2 handshakes.
 <VirtualHost *:443>
     ServerName app.example.com
     SSLEngine on
-    SSLProtocol -all +TLSv1.3
+    SSLProtocol -all +TLSv1.2 +TLSv1.3
+    SSLCipherSuite ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
     SSLCipherSuite TLSv1.3 TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
-    SSLOpenSSLConfCmd Curves X25519MLKEM768:secp384r1:secp521r1
+    SSLOpenSSLConfCmd Curves X25519MLKEM768:X25519:secp384r1:prime256v1
     SSLHonorCipherOrder on
     SSLSessionTickets off
 
+    # Certificate: RSA >= 3072 is the non-ECC WebPKI hedge; P-384 meets Chrome 164 / CNSA 1.0 only.
     SSLCertificateFile      /etc/apache2/ssl/p384_fullchain.pem
     SSLCertificateKeyFile   /etc/apache2/ssl/p384_privkey.key
     Header always set Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
@@ -169,14 +214,19 @@ APACHE_P384_TLS13_CONF = """# Plan B [P0.1] — Apache HTTPD 2.4+ Hardened TLS 1
 
 K8S_INGRESS_P384_TLS13_YAML = """# Plan B [P0.1] — Kubernetes ingress-nginx Controller ConfigMap + cert-manager P-384 Certificate + Ingress
 # Uses controller ConfigMap (NOT unsafe snippet annotations disabled after CVE-2025-1974).
+# Key exchange: X25519MLKEM768 is offered FIRST; X25519/secp384r1/prime256v1 stay as fallbacks.
+# Version gate: X25519MLKEM768 needs a controller image built against OpenSSL >= 3.5 (check the image's
+# release notes before rollout; an unknown group name makes the generated nginx.conf fail to load).
+# TLS 1.2 stays enabled with forward-secret AEAD suites only. Strict TLS 1.3-only variant: ssl-protocols "TLSv1.3".
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: ingress-nginx-controller
   namespace: ingress-nginx
 data:
-  ssl-protocols: "TLSv1.3"
-  ssl-ecdh-curve: "X25519MLKEM768:secp384r1:secp521r1"
+  ssl-protocols: "TLSv1.2 TLSv1.3"
+  ssl-ciphers: "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"
+  ssl-ecdh-curve: "X25519MLKEM768:X25519:secp384r1:prime256v1"
   ssl-session-tickets: "false"
   use-http2: "true"
   hsts: "true"
@@ -192,6 +242,8 @@ spec:
   secretName: app-p384-tls-secret
   duration: 720h
   renewBefore: 240h
+  # P-384 meets Chrome 164 / CNSA 1.0 but does not mitigate a structural ECDLP advance;
+  # non-ECC WebPKI hedge: algorithm RSA, size 4096.
   privateKey:
     algorithm: ECDSA
     size: 384
@@ -228,21 +280,30 @@ spec:
                   number: 8080
 """
 
-TRAEFIK_P384_TLS13_YAML = """# Plan B [P0.1] — Traefik v3.4+ (Go 1.24+) Hardened TLS 1.3 + P-384 / RFC 10024 Hybrid Dynamic Config
+TRAEFIK_P384_TLS13_YAML = """# Plan B [P0.1] — Traefik v3.4+ (Go 1.24+) TLS 1.3 + RFC 10024 Hybrid Key Exchange Dynamic Config (compatible profile)
 # Drop into Traefik's dynamic file provider directory (`/etc/traefik/dynamic/tls13_p384.yaml`).
 # Notes:
-#   - `X25519MLKEM768` in `curvePreferences` requires Traefik v3.4+ (built with Go 1.24+).
-#   - Attach `planb-hsts@file` to your HTTPS routers/entrypoints and set ACME `keyType: EC384`
-#     in Traefik static config for Chrome 164 (Mar 15, 2027) compliance.
+#   - Key exchange: X25519MLKEM768 is offered FIRST; X25519/CurveP384/CurveP256 stay as fallbacks.
+#   - Version gate: `X25519MLKEM768` in `curvePreferences` requires Traefik v3.4+ (built with Go 1.24+).
+#   - TLS 1.2 stays enabled with forward-secret AEAD suites only (`cipherSuites` applies to TLS <= 1.2).
+#     Strict TLS 1.3-only variant: `minVersion: VersionTLS13`.
+#   - Attach `planb-hsts@file` to your HTTPS routers/entrypoints. ACME key type: `EC384` meets Chrome 164
+#     (Mar 15, 2027) / CNSA 1.0 but does not mitigate a structural ECDLP advance; `RSA4096` is the non-ECC hedge.
 tls:
   options:
     default:
-      minVersion: VersionTLS13
+      minVersion: VersionTLS12
       sniStrict: true
+      cipherSuites:
+        - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
       curvePreferences:
         - X25519MLKEM768
+        - X25519
         - CurveP384
-        - CurveP521
+        - CurveP256
 
 http:
   middlewares:
@@ -258,6 +319,11 @@ AWS_ALB_TLS13_PQ_POLICY_TF = """# Plan B [P0.1] — Terraform AWS ALB Hardened T
 # Complies with NSA PP-26-4956 Action 2 (TLS 1.3-only) & Chrome 164 (Mar 15, 2027 P-256 CA cutoff).
 # Classical TLS 1.3 interim policy: `ELBSecurityPolicy-TLS13-1-3-FIPS-2023-04`.
 # Post-Quantum hybrid TLS 1.3 policy (recommended in supported AWS regions): `ELBSecurityPolicy-TLS13-1-3-PQ-2025-09`.
+# STRICT profile: TLS13-1-3 policies are TLS 1.3 only. If client telemetry still shows TLS 1.2, the AWS policy
+# family that also allows TLS 1.2 with PQ key exchange is `ELBSecurityPolicy-TLS13-1-2-PQ-*` (check the current AWS
+# policy table for the exact name before use).
+# Certificate: EC_secp384r1 meets Chrome 164 / CNSA 1.0 but does not mitigate a structural ECDLP advance; for the
+# non-ECC hedge import an RSA-3072/4096 certificate (check which key algorithms ACM can issue vs. import).
 
 resource "aws_acm_certificate" "planb_p384" {
   domain_name       = "app.example.com"
@@ -291,6 +357,8 @@ resource "aws_lb_listener" "https_tls13_only" {
 AWS_CLOUDFRONT_TLS13_POLICY_TF = """# Plan B [P0.1 / Wave B1] — Terraform AWS CloudFront Hardened TLS 1.3_2025 + Validated ACM P-384 (us-east-1)
 # Complies with NSA PP-26-4956 Action 2 (TLS 1.3-only) & Google Chrome 164 (Mar 15, 2027 P-256 CA cutoff).
 # Note: AWS CloudFront requires ACM certificates to be provisioned in `us-east-1` (`provider = aws.us_east_1`).
+# STRICT profile: `TLSv1.3_2025` is TLS 1.3 only for viewers. Certificate: EC_secp384r1 meets Chrome 164 / CNSA 1.0
+# but does not mitigate a structural ECDLP advance; an imported RSA-3072/4096 certificate is the non-ECC hedge.
 
 resource "aws_acm_certificate" "cloudfront_p384" {
   provider          = aws.us_east_1
@@ -364,10 +432,15 @@ resource "aws_cloudfront_distribution" "planb_tls13_cdn" {
 }
 """
 
-OPENSSL35_RFC10024_HYBRID_CNF = """# Plan B [P0.1 / Wave B1] — OpenSSL 3.5+ System-Wide RFC 10024 PQ/T Hybrid + CNSA 2.0 Interim Drop-In
+OPENSSL35_RFC10024_HYBRID_CNF = """# Plan B [P0.1 / Wave B1] — OpenSSL 3.5+ System-Wide RFC 10024 PQ/T Hybrid Drop-In (STRICT protocol profile)
 # Deploy via `OPENSSL_CONF=/etc/ssl/openssl35_rfc10024_hybrid.cnf` or include from `/etc/ssl/openssl.cnf`.
-# Enforces TLS 1.3 minimum, AES-256-GCM/ChaCha20-Poly1305 AEAD, RFC 10024 ML-KEM hybrids + P-384/P-521,
-# and disables TLS session tickets to preserve forward secrecy.
+# This is the one Plan B template that is explicitly STRICT: TLS 1.3 only, @SECLEVEL=3, SHA-384+ signature
+# algorithms. Because it is system-wide it affects every OpenSSL client and server on the host: stage it with
+# `OPENSSL_CONF` on one service first. Compatible variant: `MinProtocol = TLSv1.2` (the CipherString below then
+# restricts TLS 1.2 to ECDHE + AEAD).
+# Key exchange: hybrids are offered FIRST and X25519/secp384r1/prime256v1 stay as fallbacks.
+# Version gate: needs OpenSSL >= 3.5 (`openssl version`); the ML-KEM hybrid group names are unknown before 3.5.
+# Disables TLS session tickets to preserve forward secrecy.
 
 openssl_conf = openssl_init
 
@@ -390,9 +463,10 @@ MaxProtocol  = TLSv1.3
 # Defense-in-depth CipherString in case a caller explicitly overrides MinProtocol
 CipherString = @SECLEVEL=3:ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!eNULL
 Ciphersuites = TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
-# Leading `?` makes ML-KEM hybrid groups optional if unavailable (e.g., FIPS provider / OpenSSL 3.2-3.4),
-# preventing OpenSSL from failing open to default P-256/X25519 groups while always enforcing secp384r1/secp521r1.
-Groups       = ?X25519MLKEM768:?SecP384r1MLKEM1024:secp384r1:secp521r1
+# Leading `?` makes a group optional when the provider lacks it (e.g. a FIPS provider without ML-KEM), so the
+# list still loads; X25519/secp384r1/prime256v1 remain as fallbacks for peers without ML-KEM.
+Groups       = ?X25519MLKEM768:?SecP384r1MLKEM1024:X25519:secp384r1:prime256v1
+# Strict: no SHA-256 signature schemes, so peers presenting P-256 / sha256-only certificates fail under this profile.
 SignatureAlgorithms = ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pss_pss_sha384:rsa_pss_pss_sha512
 # `-SessionTicket` MUST precede server-only `ServerPreference` so TLS client contexts also disable tickets!
 Options      = -SessionTicket,ServerPreference
@@ -2899,15 +2973,26 @@ pub mod CairoStwoStarkSettlementGate {
 # Workstream B3 [P1]: Enterprise VPN & IPsec HNDL Shield (Libreswan + WG Rotator)
 # ---------------------------------------------------------------------------
 
-LIBRESWAN_RFC8784_PPK_CONF = """# Plan B [P1.1] — Libreswan 4.x/5.x Hardened IKEv2 + Mandatory RFC 8784 PPK (RHEL/Ubuntu/Debian)
-# Closes HNDL immediately with a 256-bit symmetric floor (~0% CPU overhead) & strips NSA Action 2 groups 22-24.
+LIBRESWAN_RFC8784_PPK_CONF = """# Plan B [P1.1] — Libreswan 4.x/5.x IKEv2 + RFC 8784 PPK, staged rollout (RHEL/Ubuntu/Debian)
+# RFC 8784 mixes a 256-bit post-quantum preshared key (PPK) into SK_d/SK_pi/SK_pr: the Child SAs and the
+# authentication then survive a break of the (EC)DH exchange, with ~0% CPU overhead.
+#
+# Stage 1 (ship this on BOTH gateways): ppk=permit — use the PPK when the peer supports it, otherwise fall back
+#   to a normal IKEv2 SA. No tunnel is lost if one side is not ready yet.
+# Stage 2 (promotion, per tunnel): only after BOTH peers are confirmed to negotiate the PPK (check both gateways'
+#   logs for the PPK being used on this connection), set `ppk=insist` on both sides and restart the connection.
+#   `insist` refuses any SA without the PPK, so promoting before the peer is ready drops the tunnel.
+# The PPK itself lives in ipsec.secrets under the id listed in `ppk-ids`; distribute it out of band.
+#
+# Proposals: ECP-384 (dh20) first, MODP-3072 as the non-ECC fallback. Neither is post-quantum and ECP-384 is not a
+# hedge against a structural ECDLP advance: the PPK is the layer that carries that protection. RFC 9370 ML-KEM
+# additional key exchange is the long-term target; enable it only on a Libreswan release that documents it.
 conn enterprise-site-to-site-ppk
     ikev2=insist
-    ppk=insist
+    ppk=permit
     ppk-ids=site-ab-ppk-2026q4
-    # Strict CNSA 2.0 / NSA PP-26-4956 interim profile: AES-256-GCM + SHA-384 + ECP-384 (DH Group 20)
-    ike=aes_gcm_c256-sha2_384;dh20
-    esp=aes_gcm_c256-null;dh20
+    ike=aes_gcm_c256-sha2_384;dh20,aes_gcm_c256-sha2_384;modp3072
+    esp=aes_gcm_c256-null;dh20,aes_gcm_c256-null;modp3072
     pfs=yes
     ikelifetime=4h
     salifetime=1h
@@ -2915,17 +3000,68 @@ conn enterprise-site-to-site-ppk
     leftid=@gw-a.example.com
     right=203.0.113.20
     rightid=@gw-b.example.com
+    # Non-ECC authentication hedge: authby=rsasig with RSA >= 3072 keys.
     authby=ecdsa
     auto=start
 """
 
-STRONGSWAN_RFC8784_PPK_SWANCTL_CONF = """# Plan B [P1.1 / Wave B3] — StrongSwan 6.0+ `swanctl.conf` Hardened IKEv2 + RFC 8784 Mandatory PPK + RFC 9370 ML-KEM-1024
-# Note: FIPS 203 `ke1_mlkem1024` requires StrongSwan 6.0+; StrongSwan 5.9.14+ automatically falls back to
-# `aes256gcm16-prfsha384-ecp384` while still enforcing RFC 8784 mandatory 256-bit PPK (`ppk_required = yes`).
+STRONGSWAN_RFC8784_PPK_SWANCTL_CONF = """# Plan B [P1.1 / Wave B3] — StrongSwan 5.9+ `swanctl.conf` Hardened IKEv2 + RFC 8784 Mandatory PPK (+ RFC 9370 ML-KEM-1024 on 6.0+)
+# Version gate: StrongSwan 5.9.x (Ubuntu 24.04, Debian 12, RHEL 9) does not know `ke1_mlkem1024`; it rejects the
+# proposal and DISCARDS the whole connection ("invalid value for: proposals"), so the tunnel never comes up.
+# The active proposals below load on 5.9+; post-quantum protection comes from the mandatory 256-bit RFC 8784 PPK
+# (`ppk_required = yes`). On StrongSwan 6.0+ (`swanctl --version`), deploy `strongswan6_mlkem_ppk_swanctl.conf`
+# (which enables RFC 9370 ML-KEM-1024 alongside mandatory PPK), or add the RFC 9370 ML-KEM-1024 key exchange first:
+#   proposals = aes256gcm16-prfsha384-ecp384-ke1_mlkem1024,aes256gcm16-prfsha384-ecp384
+#   esp_proposals = aes256gcm16-ecp384-ke1_mlkem1024,aes256gcm16-ecp384
+# Validate with `swanctl --load-conns` ("successfully loaded 1 connections") before relying on the tunnel.
 # Deploy to `/etc/swanctl/conf.d/enterprise_ppk.conf` and place your 256-bit PPK in a separate `0600` file
 # under `/etc/swanctl/conf.d/ppk_site_ab.conf` (auto-included by default `swanctl.conf`; NEVER commit PPKs to Git!).
 connections {
     enterprise-site-to-site-ppk {
+        version = 2
+        proposals = aes256gcm16-prfsha384-ecp384
+        rekey_time = 4h
+        dpd_delay = 30s
+        ppk_id = site-ab-ppk-2026q4
+        ppk_required = yes
+
+        local_addrs = 198.51.100.10
+        remote_addrs = 203.0.113.20
+
+        local {
+            auth = pubkey
+            certs = gw-a-p384.crt
+            id = gw-a.example.com
+        }
+        remote {
+            auth = pubkey
+            id = gw-b.example.com
+        }
+        children {
+            corp-net {
+                local_ts = 10.10.0.0/16
+                remote_ts = 10.20.0.0/16
+                esp_proposals = aes256gcm16-ecp384
+                rekey_time = 1h
+                start_action = start
+                dpd_action = restart
+            }
+        }
+    }
+}
+"""
+
+STRONGSWAN6_MLKEM_PPK_SWANCTL_CONF = """# Plan B [P1.1 / Wave B3 Option B] — StrongSwan 6.0+ `swanctl.conf` Hybrid RFC 9370 ML-KEM-1024 + RFC 8784 Mandatory PPK
+# Version gate: REQUIRES strongSwan >= 6.0 (`swanctl --version`) with the `ml` / `openssl` ML-KEM plugin enabled.
+# Status note: syntax per strongSwan 6.0 docs, not load-tested on strongSwan 6.0 yet (do NOT deploy on 5.9.x LTS —
+# 5.9.x rejects `ke1_mlkem1024` and discards the whole connection; use `strongswan_rfc8784_ppk_swanctl.conf` on 5.9.x).
+# Defense in depth: RFC 8784 mandatory PPK (`ppk_required = yes`) stays enabled alongside RFC 9370 ML-KEM-1024,
+# so both peers retain symmetric post-quantum protection even against a future lattice break.
+# Validate with `swanctl --load-conns` ("successfully loaded 1 connections") before cutting over traffic.
+# Deploy to `/etc/swanctl/conf.d/enterprise_mlkem_ppk.conf` and place your 256-bit PPK in a separate `0600` file
+# under `/etc/swanctl/conf.d/ppk_site_ab.conf` (auto-included by default `swanctl.conf`; NEVER commit PPKs to Git!).
+connections {
+    enterprise-site-to-site-mlkem-ppk {
         version = 2
         proposals = aes256gcm16-prfsha384-ecp384-ke1_mlkem1024,aes256gcm16-prfsha384-ecp384
         rekey_time = 4h
@@ -3028,7 +3164,8 @@ if [[ ! -f "$PSK_FILE" || -L "$PSK_FILE" ]]; then
   exit 1
 fi
 
-PERM="$(stat -c '%a' "$PSK_FILE")"
+# GNU coreutils `stat -c '%a'` (Linux) with BSD `stat -f '%Lp'` (macOS/*BSD) fallback
+PERM="$(stat -c '%a' "$PSK_FILE" 2>/dev/null || stat -f '%Lp' "$PSK_FILE")"
 if [[ "$PERM" != "600" && "$PERM" != "400" ]]; then
   echo "ERROR: Refusing PSK file with insecure permissions ($PERM); require 600 or 400" >&2
   exit 1
@@ -3061,13 +3198,20 @@ echo "ROTATED_WG_PSK_OK iface=$IFACE peer=$PEER_PUB"
 
 JWT_ES384_HS384_GUARD_PY = '''"""Plan B [P1.2] — Zero-Dependency Fail-Closed JWT Policy & HMAC Guard (Python 3.11+).
 
-Enforces strict Plan B B4 policy with zero algorithm-confusion surface:
-  - `verify_hmac_jwt(...)`: strictly ALLOWS ONLY `HS384` (>=48B key) and `HS512` (>=64B key),
-    verifying canonical Base64URL encoding and constant-time HMAC (`hmac.compare_digest`).
-  - `validate_asymmetric_jwt_policy_precheck(...)`: strictly ALLOWS ONLY `ES384` and `PS384`
-    for pre-verification policy enforcement before passing to a verified asymmetric JWS library.
-  - Strictly REJECTS `none`, legacy 256-bit algorithms, non-canonical Base64URL, `crit` headers,
-    future `iat`/`nbf`, expired `exp`, and TTL > 900s (15 min).
+Enforces Plan B B4 policy with zero algorithm-confusion surface:
+  - `validate_asymmetric_jwt_policy_precheck(...)`: for every token that crosses a service boundary.
+    The accepted algorithm set is configurable and STAGED so a migration never causes an outage:
+      * stage "migrate" (default): target algorithms plus the legacy ES256/RS256/PS256/EdDSA set, which is
+        still accepted but reported (`legacy_alg=True`) so you can measure what remains;
+      * stage "target": ES384 / PS384 / ES512 / PS512 (+ ML-DSA names if your JOSE library implements them);
+      * stage "pqc-only": ML-DSA only.
+    Select with `stage=...`, an explicit `allowed_algs=...`, or the PLANB_JWT_STAGE environment variable.
+    Recommended order for cross-service tokens: ES384 -> PS384 (RSA >= 3072) -> ML-DSA.
+  - `verify_hmac_jwt(...)`: HS384 (>=48B key) / HS512 (>=64B key) ONLY for tokens where a single issuer is
+    also the single verifier. Any service holding the shared secret can mint tokens, so never use it across
+    services. Verifies canonical Base64URL and constant-time HMAC (`hmac.compare_digest`).
+  - Always REJECTS `none`, HS* in the asymmetric path, asymmetric algs in the HMAC path, non-canonical
+    Base64URL, `crit` headers, future `iat`/`nbf`, expired `exp`, and TTL > 900s (15 min).
 """
 
 from __future__ import annotations
@@ -3076,12 +3220,26 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import time
-from typing import Any, Dict, FrozenSet, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, Optional, Tuple
 
 ALLOWED_HMAC_ALGS: FrozenSet[str] = frozenset({"HS384", "HS512"})
-ALLOWED_ASYMMETRIC_ALGS: FrozenSet[str] = frozenset({"ES384", "PS384"})
+TARGET_ASYMMETRIC_ALGS: FrozenSet[str] = frozenset({"ES384", "PS384", "ES512", "PS512"})
+# ML-DSA JOSE algorithm names follow the IETF JOSE/COSE ML-DSA draft; accept them only if the signature
+# library you hand the token to actually implements them.
+PQC_ASYMMETRIC_ALGS: FrozenSet[str] = frozenset({"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"})
+LEGACY_ASYMMETRIC_ALGS: FrozenSet[str] = frozenset({"ES256", "RS256", "PS256", "EdDSA"})
+KNOWN_ASYMMETRIC_ALGS: FrozenSet[str] = TARGET_ASYMMETRIC_ALGS | PQC_ASYMMETRIC_ALGS | LEGACY_ASYMMETRIC_ALGS
+ASYMMETRIC_STAGES: Dict[str, FrozenSet[str]] = {
+    "migrate": KNOWN_ASYMMETRIC_ALGS,
+    "target": TARGET_ASYMMETRIC_ALGS | PQC_ASYMMETRIC_ALGS,
+    "pqc-only": PQC_ASYMMETRIC_ALGS,
+}
+DEFAULT_STAGE = "migrate"
+# Backward-compatible name: the end-state classical set.
+ALLOWED_ASYMMETRIC_ALGS: FrozenSet[str] = TARGET_ASYMMETRIC_ALGS
 FORBIDDEN_HEADER_PARAMS_LOWER: FrozenSet[str] = frozenset({"crit", "jwk", "jku", "x5u", "x5c", "b64", "enc", "zip"})
 FORBIDDEN_JSON_KEYS: FrozenSet[str] = frozenset({"__proto__", "constructor", "prototype"})
 MAX_TTL_SECONDS = 900
@@ -3192,7 +3350,7 @@ def verify_hmac_jwt(
     hmac_secret: bytes,
     now_ts: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Fail-closed verifier for symmetric HS384 (>=48B key) / HS512 (>=64B key) JWTs ONLY."""
+    """Fail-closed verifier for HS384 (>=48B key) / HS512 (>=64B key) JWTs, single issuer = single verifier ONLY."""
     if not isinstance(hmac_secret, (bytes, bytearray)):
         raise ValueError("hmac_secret must be bytes or bytearray")
     alg, header, claims, parts = _validate_structure_and_claims(
@@ -3211,32 +3369,70 @@ def verify_hmac_jwt(
     return {"alg": alg, "header": header, "claims": claims, "verified_hmac": True}
 
 
+def resolve_asymmetric_allowlist(
+    stage: Optional[str] = None,
+    allowed_algs: Optional[Iterable[str]] = None,
+) -> Tuple[str, FrozenSet[str]]:
+    """Return `(stage, allowed set)`; explicit `allowed_algs` wins, then `stage`, then PLANB_JWT_STAGE, then default."""
+    if allowed_algs is not None:
+        algs = frozenset(allowed_algs)
+        unknown = algs - KNOWN_ASYMMETRIC_ALGS
+        if not algs or unknown:
+            raise ValueError(f"allowed_algs must be a non-empty subset of {sorted(KNOWN_ASYMMETRIC_ALGS)}; got {sorted(unknown) or 'empty'}")
+        return "custom", algs
+    chosen = stage if stage is not None else os.environ.get("PLANB_JWT_STAGE", DEFAULT_STAGE)
+    if chosen not in ASYMMETRIC_STAGES:
+        raise ValueError(f"Unknown JWT migration stage {chosen!r}; expected one of {sorted(ASYMMETRIC_STAGES)}")
+    return chosen, ASYMMETRIC_STAGES[chosen]
+
+
 def validate_asymmetric_jwt_policy_precheck(
     token: str,
     expected_iss: str,
     expected_aud: str,
     now_ts: Optional[int] = None,
+    stage: Optional[str] = None,
+    allowed_algs: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
-    """Pre-verification Plan B policy check for ES384/PS384 tokens (caller MUST still verify signature!)."""
+    """Pre-verification Plan B policy check for asymmetric tokens (caller MUST still verify the signature!)."""
+    used_stage, allowlist = resolve_asymmetric_allowlist(stage, allowed_algs)
     alg, header, claims, _parts = _validate_structure_and_claims(
-        token, ALLOWED_ASYMMETRIC_ALGS, expected_iss, expected_aud, now_ts
+        token, allowlist, expected_iss, expected_aud, now_ts
     )
     return {
         "alg": alg,
         "header": header,
         "claims": claims,
+        "stage": used_stage,
+        "legacy_alg": alg in LEGACY_ASYMMETRIC_ALGS,
         "signature_verified": False,
-        "note": "Pre-check only; pass to verified ES384/PS384 cryptographic verifier before trusting claims.",
+        "note": "Pre-check only; pass to a verified asymmetric JWS library before trusting claims.",
     }
 '''
 
 JWT_ES384_HS384_GUARD_MJS = r"""// Plan B [P1.2] — Zero-Dependency Fail-Closed JWT Policy & HMAC Guard (Node.js 20+ ESM)
-// Strictly separates verifyHmacJwt (HS384 >=48B / HS512 >=64B ONLY) from
-// validateAsymmetricJwtPolicyPrecheck (ES384 / PS384 ONLY) to eliminate algorithm confusion.
+// Strictly separates verifyHmacJwt (HS384 >=48B / HS512 >=64B; single issuer = single verifier ONLY) from
+// validateAsymmetricJwtPolicyPrecheck (every cross-service token) to eliminate algorithm confusion.
+// The asymmetric allowlist is configurable and STAGED so a migration never causes an outage:
+//   "migrate" (default): target algs + legacy ES256/RS256/PS256/EdDSA (accepted, reported as legacyAlg);
+//   "target": ES384/PS384/ES512/PS512 (+ ML-DSA names if your JOSE library implements them); "pqc-only": ML-DSA.
+// Select with { stage } or { allowedAlgs }, or PLANB_JWT_STAGE. Recommended order: ES384 -> PS384 -> ML-DSA.
 import crypto from "node:crypto";
 
 export const ALLOWED_HMAC_ALGS = new Set(["HS384", "HS512"]);
-export const ALLOWED_ASYMMETRIC_ALGS = new Set(["ES384", "PS384"]);
+export const TARGET_ASYMMETRIC_ALGS = new Set(["ES384", "PS384", "ES512", "PS512"]);
+// IETF JOSE/COSE ML-DSA draft names; accept only if your signature library implements them.
+export const PQC_ASYMMETRIC_ALGS = new Set(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]);
+export const LEGACY_ASYMMETRIC_ALGS = new Set(["ES256", "RS256", "PS256", "EdDSA"]);
+export const KNOWN_ASYMMETRIC_ALGS = new Set([...TARGET_ASYMMETRIC_ALGS, ...PQC_ASYMMETRIC_ALGS, ...LEGACY_ASYMMETRIC_ALGS]);
+export const ASYMMETRIC_STAGES = {
+  migrate: KNOWN_ASYMMETRIC_ALGS,
+  target: new Set([...TARGET_ASYMMETRIC_ALGS, ...PQC_ASYMMETRIC_ALGS]),
+  "pqc-only": PQC_ASYMMETRIC_ALGS,
+};
+export const DEFAULT_STAGE = "migrate";
+// Backward-compatible name: the end-state classical set.
+export const ALLOWED_ASYMMETRIC_ALGS = TARGET_ASYMMETRIC_ALGS;
 const FORBIDDEN_HEADER_PARAMS_LOWER = new Set(["crit", "jwk", "jku", "x5u", "x5c", "b64", "enc", "zip"]);
 const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 export const MAX_TTL_SECONDS = 900;
@@ -3404,16 +3600,35 @@ export function verifyHmacJwt(token, { expectedIss, expectedAud, hmacSecret, now
   return { alg, header, claims, verifiedHmac: true };
 }
 
-export function validateAsymmetricJwtPolicyPrecheck(token, { expectedIss, expectedAud, nowSec } = {}) {
+export function resolveAsymmetricAllowlist({ stage, allowedAlgs } = {}) {
+  if (allowedAlgs !== undefined) {
+    const algs = new Set(allowedAlgs);
+    const unknown = [...algs].filter((a) => !KNOWN_ASYMMETRIC_ALGS.has(a));
+    if (algs.size === 0 || unknown.length > 0) {
+      throw new Error(`allowedAlgs must be a non-empty subset of ${[...KNOWN_ASYMMETRIC_ALGS].join(",")}`);
+    }
+    return { stage: "custom", allowlist: algs };
+  }
+  const chosen = stage ?? process.env.PLANB_JWT_STAGE ?? DEFAULT_STAGE;
+  if (!Object.prototype.hasOwnProperty.call(ASYMMETRIC_STAGES, chosen)) {
+    throw new Error(`Unknown JWT migration stage '${chosen}'`);
+  }
+  return { stage: chosen, allowlist: ASYMMETRIC_STAGES[chosen] };
+}
+
+export function validateAsymmetricJwtPolicyPrecheck(token, { expectedIss, expectedAud, nowSec, stage, allowedAlgs } = {}) {
+  const resolved = resolveAsymmetricAllowlist({ stage, allowedAlgs });
   const { alg, header, claims } = validateStructureAndClaims(
-    token, ALLOWED_ASYMMETRIC_ALGS, expectedIss, expectedAud, nowSec
+    token, resolved.allowlist, expectedIss, expectedAud, nowSec
   );
   return {
     alg,
     header,
     claims,
+    stage: resolved.stage,
+    legacyAlg: LEGACY_ASYMMETRIC_ALGS.has(alg),
     signatureVerified: false,
-    note: "Pre-check only; pass to verified ES384/PS384 cryptographic verifier before trusting claims.",
+    note: "Pre-check only; pass to a verified asymmetric JWS library before trusting claims.",
   };
 }
 """
@@ -3421,7 +3636,10 @@ export function validateAsymmetricJwtPolicyPrecheck(token, { expectedIss, expect
 STEP_SSH_P384_CA_SH = """#!/usr/bin/env bash
 set -euo pipefail
 # Plan B [P1.2] — Smallstep `step-ca` Short-Lived P-384 SSH Certificate Provisioning (DRY-RUN BY DEFAULT)
-# Replaces static RSA-2048/P-256 SSH keys with 8-hour short-lived user certs & 720-hour P-384 host certs.
+# Replaces static RSA-2048/P-256 SSH keys with 8-hour short-lived user certs & 720-hour host certs.
+# P-384 meets CNSA 1.0 but does NOT mitigate a structural ECDLP advance; the non-ECC hedge is RSA-4096
+# (`--kty RSA --size 4096` instead of `--kty EC --crv P-384`, served as rsa-sha2-512/rsa-sha2-256).
+# Session confidentiality comes from the hybrid PQ key exchange, not from the host-key curve.
 APPLY=false
 [[ "${1:-}" == "--apply" ]] && APPLY=true
 
@@ -3437,6 +3655,8 @@ if [[ "$APPLY" != "true" ]]; then
   echo "       HostCertificate /etc/ssh/ssh_host_ecdsa_p384_key-cert.pub"
   echo "       TrustedUserCAKeys /etc/ssh/ssh_user_ca_p384.pub"
   echo "       HostKeyAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384"
+  echo "       KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,<your existing list>"
+  echo "       (mlkem768x25519-sha256 needs OpenSSH >= 9.9: check 'ssh -Q kex'; validate with 'sshd -t')"
   echo "  6) Audit live daemon: ssh-audit -j localhost | grep ecdsa-sha2-nistp384"
   exit 0
 fi
@@ -3477,15 +3697,17 @@ jobs:
           cosign sign-blob --yes --key "$KMS_P384_KEY_URI" --output-signature "${ARTIFACT}.p384.sig" "$ARTIFACT"
 """
 
-SSHD_PQC_HYBRID_P384_CONF = """# Plan B [P1.2 / Wave B4] — OpenSSH 9.9+/10.0+ Post-Quantum Hybrid KEX + P-384 Short-Lived Certificate Drop-In
+SSHD_PQC_HYBRID_P384_CONF = """# Plan B [P1.2 / Wave B4] — OpenSSH 8.5+ (ML-KEM on 9.9+) Post-Quantum Hybrid KEX + P-384 Short-Lived Certificate Drop-In
 # IMPORTANT (OpenSSH first-match-wins): Deploy to `/etc/ssh/sshd_config.d/00-socrate-planb-pqc.conf` (prefix `00-`,
 # NOT `99-`) so earlier distro/cloud drop-ins (e.g., `50-cloud-init.conf`) cannot silently override these directives!
-# OpenSSH version note: `mlkem768x25519-sha256` and unqualified `sntrup761x25519-sha512` require OpenSSH 9.9+.
-# For OpenSSH 9.0–9.8 (where unknown KEX names cause `sshd -t` to fail), use:
-#   KexAlgorithms sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
+# OpenSSH version gate: an unknown KEX name is a FATAL `sshd -t` error (sshd will not start, even with the `^` prefix).
+# The active line below loads on OpenSSH >= 8.5 (Ubuntu 22.04/24.04, Debian 12, RHEL 9) and negotiates the
+# sntrup761x25519 post-quantum hybrid; ecdh-sha2-nistp384 keeps every OpenSSH >= 5.7 and PuTTY client connected.
+# On OpenSSH >= 9.9 (`ssh -V`), replace it with the ML-KEM hybrid first:
+#   KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
 # Always validate via `sshd -t` before reloading!
 
-KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
+KexAlgorithms sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
 Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com
 MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
 
@@ -3496,7 +3718,8 @@ HostCertificate /etc/ssh/ssh_host_ecdsa_p384_key-cert.pub
 TrustedUserCAKeys /etc/ssh/ssh_user_ca_p384.pub
 
 HostKeyAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
-PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
+# User keys: ed25519 stays accepted so existing users are not locked out; move them to P-384 certificates over time.
+PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
 CASignatureAlgorithms ecdsa-sha2-nistp384,rsa-sha2-512
 RequiredRSASize 3072
 
@@ -4546,19 +4769,22 @@ TAILSCALE_HEADSCALE_ZTNA_ACL_JSON = """{
 # Plan B Wave B4.2 — OpenSSH Client PQC, Git SSH P-384 Signing & Supply-Chain Policy
 # ---------------------------------------------------------------------------
 
-SSH_CLIENT_PQC_HYBRID_P384_CONF = """# Plan B [P1.2 / Wave B4.2] — OpenSSH 9.9+/10.0+ Client Post-Quantum Hybrid KEX + P-384 Hardening Drop-In
+SSH_CLIENT_PQC_HYBRID_P384_CONF = """# Plan B [P1.2 / Wave B4.2] — OpenSSH 8.5+ (ML-KEM on 9.9+) Client Post-Quantum Hybrid KEX + P-384 Hardening Drop-In
 # Epistemic basis: OFFICIAL_POLICY (NSA PP-26-4956 Action 2, CNSA 2.0, CVE-2023-48795 Terrapin mitigation).
 # Deploy to `/etc/ssh/ssh_config.d/00-socrate-planb-pqc.conf` (prefix `00-` for OpenSSH first-match-wins)
 # or include at the top of `~/.ssh/config`.
-# OpenSSH 9.0-9.8 compatibility: replace KexAlgorithms with `sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384`.
+# OpenSSH version gate: an unknown KEX name makes EVERY `ssh` command fail under `Host *`. The active line loads on
+# OpenSSH >= 8.5 and negotiates the sntrup761x25519 hybrid. On OpenSSH >= 9.9 (`ssh -V`) use the ML-KEM hybrid first:
+#   KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
+# ed25519 host and user keys stay accepted so existing servers and keys keep working; migrate them to P-384 over time.
 # Validate syntax cleanly via `ssh -G -F /etc/ssh/ssh_config.d/00-socrate-planb-pqc.conf example.internal`.
 
 Host *
-    KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
+    KexAlgorithms sntrup761x25519-sha512@openssh.com,ecdh-sha2-nistp384
     Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com
     MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
-    HostKeyAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
-    PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
+    HostKeyAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
+    PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp384,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-512
     CASignatureAlgorithms ecdsa-sha2-nistp384,rsa-sha2-512
     RequiredRSASize 3072
     StrictHostKeyChecking yes
@@ -4644,7 +4870,7 @@ spec:
               entries:
                 - keyless:
                     issuer: "https://token.actions.githubusercontent.com"
-                    subjectRegExp: '^https://github\.com/your-org/.*'
+                    subjectRegExp: '^https://github\\.com/your-org/.*'
                     rekor:
                       url: "https://rekor.sigstore.dev"
                     ctlog:
@@ -6799,6 +7025,144 @@ spec:
 """
 
 # ---------------------------------------------------------------------------
+# Workstream B5 [P1.4 / Wave B5.4]: Cloud KMS HSM Signers, Bitcoin Miniscript
+# Vaults, Ethereum Web3Signer Remote Validators & EIP-712/Permit2 Guardrails
+# ---------------------------------------------------------------------------
+
+CLOUD_KMS_SIGNING_KEY_POLICY_TF = """# Plan B [P1.4 / Wave B5.4] — Multi-Cloud KMS / CloudHSM Asymmetric Signing Key Policy (AWS / GCP / Azure)
+# Epistemic basis:
+#   - OFFICIAL_POLICY: NSA PP-26-4956, CNSA 2.0, Chrome 164 (Mar 15 2027), FIPS 140-3 Level 3 HSM non-exportable keys.
+#   - PEER_REVIEWED: arXiv:2603.28846 (secp256k1/P-256 margin erosion -> mandate P-384 / HSM-backed signing keys).
+
+resource "aws_kms_key" "custody_p384_signer" {
+  description              = "CryptoShield Plan B5.4 P-384 signing key (non-exportable, 30-day deletion window)"
+  key_usage                = "SIGN_VERIFY"
+  customer_master_key_spec = "ECC_NIST_P384"
+  deletion_window_in_days  = 30
+  multi_region             = false
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AllowCustodySignerRoleOnly"
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::${var.aws_account_id}:role/custody-signer-p384" }
+        Action    = ["kms:Sign", "kms:GetPublicKey", "kms:DescribeKey"]
+        Resource  = "*"
+      }
+    ]
+  })
+}
+
+resource "google_kms_crypto_key" "custody_hsm_p384_signer" {
+  name                       = "custody-hsm-p384-signer"
+  key_ring                   = google_kms_key_ring.custody.id
+  purpose                    = "ASYMMETRIC_SIGN"
+  destroy_scheduled_duration = "2592000s"
+
+  version_template {
+    algorithm        = "EC_SIGN_P384_SHA384"
+    protection_level = "HSM"
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "azurerm_key_vault" "custody_hsm_vault" {
+  name                       = "kv-cryptoshield-custody-hsm"
+  location                   = var.azure_location
+  resource_group_name        = var.azure_resource_group
+  tenant_id                  = var.azure_tenant_id
+  sku_name                   = "premium"
+  soft_delete_retention_days = 90
+  purge_protection_enabled   = true
+}
+
+resource "azurerm_key_vault_key" "custody_hsm_p384_signer" {
+  name         = "custody-hsm-p384-signer"
+  key_vault_id = azurerm_key_vault.custody_hsm_vault.id
+  key_type     = "EC-HSM"
+  curve        = "P-384"
+  key_opts     = ["sign", "verify"]
+  exportable   = false
+}
+"""
+
+BTC_MINISCRIPT_VAULT_POLICY_YAML = """# Plan B [P1.4 / Wave B5.4] — Institutional & Self-Custody Bitcoin BIP-380/388 Miniscript wsh() Vault Policy
+# Epistemic basis:
+#   - PEER_REVIEWED: Google QAI / Stanford / EF arXiv:2603.28846 (<500k physical qubits for exposed secp256k1 pubkeys)
+#   - OFFICIAL_POLICY: BIP-380 Output Descriptors, BIP-388 Wallet Policies, BIP-68 CSV Timelocks, BIP-360 P2MR readiness
+apiVersion: custody.socrateai.org/v1
+kind: BitcoinMiniscriptVaultPolicy
+metadata:
+  name: institutional-btc-miniscript-wsh-timelock-vault
+spec:
+  descriptor_wrapper: "wsh"
+  forbid_taproot_keypath: true
+  require_bip388_wallet_policy_registration: true
+  require_hardened_derivation_paths: true
+  bip48_derivation_template: "m/48'/0'/0'/2'"
+  min_active_quorum: 2
+  min_total_signers: 3
+  require_distinct_hardware_vendors: true
+  require_csv_relative_timelock: true
+  min_recovery_timelock_blocks: 4320
+  max_recovery_timelock_blocks: 52560
+  forbid_address_reuse: true
+  forbid_non_standard_miniscript: true
+  bip360_p2mr_migration_ready: true
+"""
+
+ETH_WEB3SIGNER_VALIDATOR_POLICY_YAML = """# Plan B [P1.4 / Wave B5.4] — Hardened Ethereum Web3Signer Institutional Validator & Remote Signer Policy
+# Epistemic basis:
+#   - OFFICIAL_POLICY: NSA PP-26-4956 Action 2 (mTLS, zero unauthenticated remote signing), EIP-3076 slashing protection.
+#   - PEER_REVIEWED: arXiv:2603.28846 (zero plaintext local keystores; external HSM/Vault/KMS backed signing).
+http-listen-host: "127.0.0.1"
+http-listen-port: 9000
+http-host-allowlist:
+  - "signer.internal.example"
+http-cors-origins:
+  - "https://validator.internal.example"
+tls-keystore-file: "/etc/web3signer/tls/p384_keystore.p12"
+tls-keystore-password-file: "/run/secrets/web3signer_tls_pw"
+tls-known-clients-file: "/etc/web3signer/tls/known_clients.txt"
+tls-allow-any-client: false
+slashing-protection-enabled: true
+slashing-protection-db-url: "jdbc:postgresql://pg-slashing.internal.example:5432/web3signer?sslmode=verify-full"
+slashing-protection-pruning-enabled: true
+key-manager-backend: "hashicorp-vault-hsm"
+allow-raw-blind-signing: false
+metrics-enabled: true
+metrics-host: "127.0.0.1"
+"""
+
+EIP712_PERMIT2_SIGNING_POLICY_JSON = """{
+  "schema": "socrateai.eip712_permit2_signing_policy/v1",
+  "epistemic_basis": {
+    "quantum_margin": "PEER_REVIEWED (arXiv:2603.28846)",
+    "signing_standard": "OFFICIAL_POLICY (EIP-712, EIP-2612, Permit2, EIP-7702 Defense)"
+  },
+  "require_domain_chain_id": true,
+  "require_non_zero_verifying_contract": true,
+  "forbid_unlimited_approvals": true,
+  "max_permit_deadline_seconds": 3600,
+  "max_permit2_expiration_seconds": 86400,
+  "forbid_blind_eth_sign": true,
+  "forbid_set_approval_for_all": true,
+  "forbid_delegatecall_typed_data": true,
+  "forbid_eip7702_authorization_signing": true,
+  "require_spender_allowlist": true,
+  "allowed_spenders": [
+    "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+    "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+  ]
+}
+"""
+
+# ---------------------------------------------------------------------------
 # Industry Patch Kit Generator (`patches/industry_plan_b/`)
 # ---------------------------------------------------------------------------
 
@@ -6852,6 +7216,7 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
         "b2_bn254_zk/eip4844_kzg_da_pqc_transition_policy.json": EIP4844_KZG_DA_PQC_TRANSITION_POLICY_JSON,
         "b3_vpn_ipsec/libreswan_rfc8784_ppk.conf": LIBRESWAN_RFC8784_PPK_CONF,
         "b3_vpn_ipsec/strongswan_rfc8784_ppk_swanctl.conf": STRONGSWAN_RFC8784_PPK_SWANCTL_CONF,
+        "b3_vpn_ipsec/strongswan6_mlkem_ppk_swanctl.conf": STRONGSWAN6_MLKEM_PPK_SWANCTL_CONF,
         "b3_vpn_ipsec/rosenpass_wireguard_hybrid.toml": ROSENPASS_WIREGUARD_HYBRID_TOML,
         "b3_vpn_ipsec/wireguard_psk_rotator.sh": WIREGUARD_PSK_ROTATOR_SH,
         "b3_vpn_ipsec/openvpn_tls13_p384_tls_crypt_v2.conf": OPENVPN_TLS13_P384_TLS_CRYPT_V2_CONF,
@@ -6894,6 +7259,10 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
         "b5_secp256k1_custody/hsm_pkcs11_hedged_ecdsa_policy.yaml": HSM_PKCS11_HEDGED_ECDSA_POLICY_YAML,
         "b5_secp256k1_custody/eth_safe_timelock_guard_policy.json": ETH_SAFE_TIMELOCK_GUARD_POLICY_JSON,
         "b5_secp256k1_custody/mpc_threshold_ecdsa_custody_policy.yaml": MPC_THRESHOLD_ECDSA_CUSTODY_POLICY_YAML,
+        "b5_secp256k1_custody/cloud_kms_signing_key_policy.tf": CLOUD_KMS_SIGNING_KEY_POLICY_TF,
+        "b5_secp256k1_custody/btc_miniscript_vault_policy.yaml": BTC_MINISCRIPT_VAULT_POLICY_YAML,
+        "b5_secp256k1_custody/eth_web3signer_validator_policy.yaml": ETH_WEB3SIGNER_VALIDATOR_POLICY_YAML,
+        "b5_secp256k1_custody/eip712_permit2_signing_policy.json": EIP712_PERMIT2_SIGNING_POLICY_JSON,
         "b6_cbom_siem_governance/prometheus_cryptoshield_alerts.yaml": PROMETHEUS_CRYPTOSHIELD_ALERTS_YAML,
         "b6_cbom_siem_governance/splunk_sentinel_cryptoshield_cef_rules.yaml": SPLUNK_SENTINEL_CRYPTOSHIELD_CEF_RULES_YAML,
         "b6_cbom_siem_governance/cbom_governance_policy.json": CBOM_GOVERNANCE_POLICY_JSON,
@@ -6917,7 +7286,7 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
         written.append(rel)
 
     manifest = {
-        "kit_version": "2.24.0-planb-wave-b4-oidc-keycloak-dex-argocd-flux",
+        "kit_version": "2.25.0-planb-wave-b5-kms-miniscript-web3signer-eip712",
         "scope": "Plan B General Industry Quick-Win Non-PQC & Hybrid Protection Suite (Workstreams B1-B6)",
         "epistemic_basis": "OFFICIAL_POLICY (Chrome 164 Mar 15 2027, NSA PP-26-4956, NIST IR 8547, RFC 8784, RFC 8725, RFC 10024, EIP-2537, BIP-360 P2MR)",
         "workstreams": {
@@ -6967,8 +7336,9 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
                 "Ethereum EIP-4844 / PeerDAS KZG DA & FRI-WHIR PQC Transition Policy JSON",
             ],
             "B3_P1_VPN_IPsec": [
-                "Libreswan RFC 8784 Mandatory PPK",
-                "StrongSwan swanctl.conf RFC 8784 PPK + RFC 9370 ML-KEM-1024",
+                "Libreswan RFC 8784 PPK (permit, then insist)",
+                "StrongSwan 5.9 LTS swanctl.conf RFC 8784 Mandatory PPK (safe default)",
+                "StrongSwan 6.0+ swanctl.conf Hybrid RFC 9370 ML-KEM-1024 + RFC 8784 Mandatory PPK",
                 "Rosenpass Post-Quantum Hybrid PSK Sidecar for WireGuard",
                 "WireGuard Coordinated PSK Rotator",
                 "OpenVPN 2.6+ TLS 1.3 + P-384 + tls-crypt-v2 256-bit PQ Wrap",
@@ -6985,11 +7355,11 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
                 "Nebula Zero-Trust Overlay Mesh (AES-256-GCM + Revocation Disconnect + Drop Firewall) YAML",
             ],
             "B4_P1_SSH_JWT_SupplyChain": [
-                "Python HS384/HS512/ES384 Guard (RFC 8725 §3.11 header-injection reject)",
-                "Node.js HS384/HS512/ES384 Guard (RFC 8725 §3.11 header-injection reject)",
+                "Python staged ES384/PS384/ML-DSA + single-verifier HS384 Guard (RFC 8725 §3.11 header-injection reject)",
+                "Node.js staged ES384/PS384/ML-DSA + single-verifier HS384 Guard (RFC 8725 §3.11 header-injection reject)",
                 "OpenSSH 9.9+/10.0+ ML-KEM-768 Hybrid KEX + P-384 Cert Drop-In",
                 "Fail-Closed OIDC / API Gateway ES384/PS384 JWKS Policy YAML",
-                "step-ssh P-384 CA",
+                "step-ssh SSH CA (P-384 or RSA-4096)",
                 "Cosign Fail-Closed Dual-Sign Workflow",
                 "OpenSSH 9.9+/10.0+ Client PQC Hybrid KEX + StrictHostKeyChecking Drop-In",
                 "Git SSH P-384 Commit/Tag Signing & Object Integrity (.gitconfig)",
@@ -7011,6 +7381,10 @@ def generate_industry_plan_b_kit(out_dir: Path) -> Dict[str, Any]:
                 "FIPS 140-3 Level 3 HSM / PKCS#11 Hedged ECDSA & Post-Sign Verify Policy YAML",
                 "Institutional Gnosis Safe v1.4.1+ Timelock & EIP-712 Guard Policy JSON",
                 "Institutional Threshold ECDSA / MPC Custody Policy (CGGMP21 / DKLs23) YAML",
+                "Multi-Cloud KMS / CloudHSM Asymmetric P-384 Non-Exportable Signing Key Policy Terraform (AWS/GCP/Azure)",
+                "Institutional Bitcoin BIP-380/388 Miniscript wsh() CSV Timelock Vault Policy YAML",
+                "Hardened Ethereum Web3Signer Institutional Validator & Remote Signer mTLS/Slashing Policy YAML",
+                "Institutional EIP-712 Typed-Data & Permit2 Signing Guardrail Policy JSON",
             ],
             "B6_P1_CBOM_SIEM_Governance": [
                 "Prometheus / Alertmanager CBOM Governance Alert Rules YAML",
@@ -7042,18 +7416,37 @@ _NGINX_ECDH_RE = re.compile(r"^(\s*ssl_ecdh_curve\s+)([^;]+)(;.*)$", re.IGNORECA
 _APACHE_SSL_PROTO_RE = re.compile(r"^(\s*SSLProtocol\s+)(.+)$", re.IGNORECASE)
 _HAPROXY_BIND_OPT_RE = re.compile(r"^(\s*ssl-default-bind-options\s+)(.+)$", re.IGNORECASE)
 _HAPROXY_MIN_VER_RE = re.compile(r"\bssl-min-ver\s+\S+", re.IGNORECASE)
-_STRONGSWAN_PROPOSAL_RE = re.compile(
-    r"^(\s*(?:proposals|ike_proposals|esp_proposals|ah_proposals)\s*=\s*)(.+)$",
+# IKE/IPsec proposal directives (Libreswan `ike=`/`esp=`/`phase2alg=`, strongSwan swanctl `proposals`/`esp_proposals`/`ah_proposals`).
+# Anchored at line start or right after `{`/`;`, so nested swanctl blocks (`children { net { esp_proposals = ... } }`)
+# are rewritten exactly like top-level `proposals`, while prose such as `description: esp = ...` is not.
+_IKE_PROPOSAL_RE = re.compile(
+    r"((?:^|[{;])\s*(?:ike|esp|phase2alg|proposals|esp_proposals|ah_proposals)\s*[=:]\s*)([^\s{}#]+)",
     re.IGNORECASE,
 )
-_LIBRESWAN_PROPOSAL_RE = re.compile(
-    r"^(\s*(?:ike|esp|phase2alg)\s*=\s*)(.+)$",
-    re.IGNORECASE,
-)
-_WEAK_VPN_DH_TOKEN_RE = re.compile(
-    r"^(?:modp(?:768|1024|1536|2048)|modp1024s160|modp2048s(?:224|256)|ecp(?:192|224|256)|dh(?:1|2|5|14|19|2[234]))$",
-    re.IGNORECASE,
-)
+# MODP <= 2048 (incl. RFC 5114 groups 22-24 as strongSwan names them) and Libreswan dhN aliases.
+_IKE_WEAK_MODP_RE = re.compile(r"\bmodp(?:768|1024|1536|2048)(?:s160|s224|s256)?\b", re.IGNORECASE)
+_IKE_WEAK_DH_ALIAS_RE = re.compile(r"(?<![A-Za-z0-9])dh(?:1|2|5|14|22|23|24)(?![0-9A-Za-z])", re.IGNORECASE)
+_TLS_FFDHE2048_RE = re.compile(r"\bffdhe2048\b", re.IGNORECASE)
+# OpenSSH hybrid post-quantum key exchanges, offered first. mlkem768x25519-sha256 needs OpenSSH >= 9.9;
+# sntrup761x25519-sha512@openssh.com needs >= 8.5 (default since 9.0). Unknown names make sshd refuse to start.
+SSH_HYBRID_KEX_PREPEND: Tuple[str, ...] = ("mlkem768x25519-sha256", "sntrup761x25519-sha512@openssh.com")
+# ssh-rsa (SHA-1) -> SHA-2 signatures over the SAME RSA keys (RFC 8332): RSA users are never locked out.
+_SSH_RSA_SHA2_REPLACEMENTS: Dict[str, Tuple[str, ...]] = {
+    "ssh-rsa": ("rsa-sha2-512", "rsa-sha2-256"),
+    "ssh-rsa-cert-v01@openssh.com": ("rsa-sha2-512-cert-v01@openssh.com", "rsa-sha2-256-cert-v01@openssh.com"),
+}
+_SSH_DSA_TOKENS = frozenset({"ssh-dss", "ssh-dss-cert-v01@openssh.com"})
+# nginx `ssl_ecdh_curve` target: hybrid first, then the classical fallbacks most clients still need.
+NGINX_HYBRID_GROUPS: Tuple[str, ...] = ("X25519MLKEM768", "X25519", "secp384r1", "prime256v1")
+_NGINX_GROUP_SYNONYMS: Dict[str, str] = {
+    "x25519mlkem768": "X25519MLKEM768",
+    "x25519": "X25519",
+    "secp384r1": "secp384r1",
+    "p-384": "secp384r1",
+    "prime256v1": "prime256v1",
+    "secp256r1": "prime256v1",
+    "p-256": "prime256v1",
+}
 _SSH_ALG_DIRECTIVE_RE = re.compile(
     r"^(\s*(?:HostKeyAlgorithms|PubkeyAcceptedAlgorithms|PubkeyAcceptedKeyTypes|CASignatureAlgorithms)(?:\s*=\s*|\s+))(.+)$",
     re.IGNORECASE,
@@ -7061,24 +7454,11 @@ _SSH_ALG_DIRECTIVE_RE = re.compile(
 _SSH_KEX_DIRECTIVE_RE = re.compile(r"^(\s*KexAlgorithms(?:\s*=\s*|\s+))(.+)$", re.IGNORECASE)
 _SSH_CIPHERS_DIRECTIVE_RE = re.compile(r"^(\s*Ciphers(?:\s*=\s*|\s+))(.+)$", re.IGNORECASE)
 _SSH_MACS_DIRECTIVE_RE = re.compile(r"^(\s*MACs(?:\s*=\s*|\s+))(.+)$", re.IGNORECASE)
-_SSH_WEAK_SIG_TOKENS = frozenset({
-    "ssh-rsa", "ssh-dss", "ecdsa-sha2-nistp256", "ssh-ed25519",
-})
-_SSH_WEAK_CERT_SIG_TOKENS = frozenset({
-    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
-    "ssh-ed25519-cert-v01@openssh.com",
-    "ssh-rsa-cert-v01@openssh.com",
-    "ssh-dss-cert-v01@openssh.com",
-})
-_SSH_WEAK_KEX_TOKENS = frozenset({
+# SHA-1 key exchanges (RFC 9142 "MUST NOT"/"SHOULD NOT"): removed only when another entry remains.
+_SSH_SHA1_KEX_TOKENS = frozenset({
     "diffie-hellman-group1-sha1",
     "diffie-hellman-group14-sha1",
-    "diffie-hellman-group14-sha256",
     "diffie-hellman-group-exchange-sha1",
-    "diffie-hellman-group-exchange-sha256",
-    "ecdh-sha2-nistp256",
-    "curve25519-sha256",
-    "curve25519-sha256@libssh.org",
 })
 _SSH_WEAK_CIPHER_TOKENS = frozenset({
     "aes128-cbc", "aes192-cbc", "aes256-cbc", "3des-cbc", "blowfish-cbc", "cast128-cbc",
@@ -7105,8 +7485,8 @@ _AWS_CLOUDFRONT_MIN_PROTO_RE = re.compile(
 )
 _IKE_KEYEXCHANGE_V1_RE = re.compile(r"^(\s*keyexchange\s*=\s*)(ikev1)(\s*)$", re.IGNORECASE)
 _LIBRESWAN_IKEV2_NO_RE = re.compile(r"^(\s*ikev2\s*=\s*)(no|never|permit|propose)(\s*)$", re.IGNORECASE)
-_LIBRESWAN_PPK_WEAK_RE = re.compile(r"^(\s*ppk\s*=\s*)(no|never|permit)(\s*)$", re.IGNORECASE)
-_SWANCTL_PPK_REQ_NO_RE = re.compile(r"^(\s*ppk_required\s*=\s*)(no|false|0)(\s*)$", re.IGNORECASE)
+# ppk=no/never -> permit. `permit` is left alone: promoting to `insist` before every peer has a PPK drops tunnels.
+_LIBRESWAN_PPK_WEAK_RE = re.compile(r"^(\s*ppk\s*=\s*)(no|never)(\s*)$", re.IGNORECASE)
 _SWANCTL_VERSION_WEAK_RE = re.compile(r"^(\s*version\s*=\s*)([01])(\s*)$", re.IGNORECASE)
 # REX-004 Data-Tier directive-anchored dry-run rewrite regexes (PostgreSQL, Redis/Valkey, Apache Kafka)
 _PG_MIN_PROTO_RE = re.compile(
@@ -7302,16 +7682,16 @@ _LEGACY_TLS_TOKEN_RW_RE = re.compile(r"\b(?:SSLv[23]|TLSv1\.[012](?!\d)|TLSv1(?!
 # Complete 100% coverage of CONFIG_AUDIT_RULES (tls_pki_auditor) + BN254 rules (bn254_migration)
 _RULE_TO_WORKSTREAM: Dict[str, Tuple[str, str, str]] = {
     # B1 [P0] WebPKI / TLS / Curves / Forbidden Symmetric
-    "chrome164-p256-ca-distrust": ("B1", "P0", "Re-chain CA/intermediate to P-384 (Let's Encrypt E5/E6 or step-ca P-384) before Mar 15, 2027"),
-    "tls-legacy-protocol": ("B1", "P0", "Enforce TLSv1.3 minimum using B1 proxy/CDN/data-tier/OSS/enterprise template (nginx/Caddy/HAProxy/Envoy/Apache/K8s/Traefik/AWS/OpenSSL 3.5+/PostgreSQL/Redis/Kafka/PHP/MySQL/MongoDB/RabbitMQ/Node/Gunicorn/Spring/Go/Rust/Elasticsearch/Postfix)"),
+    "chrome164-p256-ca-distrust": ("B1", "P0", "Re-chain CA/intermediate before Mar 15, 2027: RSA-3072/4096 as the non-ECC WebPKI hedge, P-384 (e.g. Let's Encrypt E-series) only where CNSA 1.0 compliance requires it; internal CAs: ML-DSA/SLH-DSA"),
+    "tls-legacy-protocol": ("B1", "P0", "Remove TLS <= 1.1; enable TLS 1.3 with X25519MLKEM768 first using a B1 proxy/CDN/data-tier/OSS/enterprise template (nginx/Caddy/HAProxy/Envoy/Apache/K8s/Traefik/AWS ALB/CloudFront/OpenSSL 3.5+/PostgreSQL/Redis/Kafka/PHP/MySQL/MongoDB/RabbitMQ/Node/Gunicorn/Spring/Go/Rust/Elasticsearch/Postfix); keep TLS 1.2 forward-secret AEAD until client telemetry allows TLS 1.3-only"),
     "data-tier-tls-or-auth-weak": ("B1", "P0", "Harden PostgreSQL/Redis/Kafka data-tier TLS 1.3 P-384, mTLS, hostname verification & SCRAM-SHA-256 (REX-004 templates)"),
     "oss-runtime-tls-weak": ("B1", "P0", "Harden PHP/MySQL/MongoDB/RabbitMQ/Node.js/Python TLS 1.3 P-384 & peer verification (REX-006 templates)"),
     "enterprise-runtime-tls-weak": ("B1", "P0", "Harden Java/Spring Boot, Go crypto/tls, Rust rustls, Elasticsearch/OpenSearch & Postfix TLS 1.3 + P-384 / RFC 10024 hybrid (Wave B1.2 templates)"),
     "cloud-gateway-or-dotnet-tls-weak": ("B1", "P0", "Enforce TLS 1.3 + P-384 across GCP Cloud LB (`gcp_cloud_lb_tls13_policy.tf`), Azure AppGw/FrontDoor (`azure_app_gateway_tls13_policy.tf`), Kong Gateway (`kong_gateway_tls13_p384.conf`), and .NET Kestrel/HttpClient (`dotnet_kestrel_tls13_p384.cs`)"),
     "edge-certmgr-gateway-etcd-weak": ("B1", "P0", "Enforce Cloudflare strict TLS 1.3 (`cloudflare_edge_tls13_policy.tf`), cert-manager ECDSA P-384 rotating certificates (`k8s_cert_manager_p384_issuer.yaml`), Kubernetes Gateway API TLS 1.3 (`k8s_gateway_api_tls13_policy.yaml`), and etcd TLS 1.3 mTLS (`etcd_tls13_p384_cluster.yaml`)"),
     "crypto-forbidden-symmetric-cipher": ("B1", "P0", "Eliminate AES-ECB/3DES/RC4 immediately; enforce AES-256-GCM AEAD on TLS 1.3"),
-    "ecc-p256-standalone": ("B1", "P0", "Upgrade key exchange to X25519MLKEM768:secp384r1 and leaf/CA certs to P-384"),
-    "ecc-binary-or-legacy-curve": ("B1", "P0", "Remove P-192/P-224/K-233/B-233 immediately; migrate to P-384/RFC 10024"),
+    "ecc-p256-standalone": ("B1", "P0", "Key exchange: X25519MLKEM768:X25519:secp384r1:prime256v1 (hybrid first, fallbacks kept, OpenSSL >= 3.5); certificates: RSA-3072/4096 WebPKI hedge or ML-DSA internal PKI (P-384 does not mitigate a structural ECDLP advance)"),
+    "ecc-binary-or-legacy-curve": ("B1", "P0", "Remove P-192/P-224/K-233/B-233 immediately; hybrid ML-KEM key exchange (RFC 10024) and RSA-3072/4096 or ML-DSA authentication"),
     "ecc-25519-standalone": ("B1", "P0", "Upgrade standalone Curve25519/Ed25519 to RFC 10024 X25519MLKEM768 or WireGuard 256-bit PSK"),
     # B2 [P0] BN254 / Pairing ZK
     "ecc-bn254-pairing-critical": ("B2", "P0", "Wrap bridge in 25-bucket rolling BN254TimelockGuard.sol -> migrate to EIP-2537 BLS12-381 or STARK"),
@@ -7327,7 +7707,7 @@ _RULE_TO_WORKSTREAM: Dict[str, Tuple[str, str, str]] = {
     "zkvm-stark-wrapper-or-devmode": ("B2", "P0", "Eliminate zkVM BN254 SNARK wrappers, dev/mock prover bypasses, and sub-100-bit FRI configs (Wave B2.3 templates)"),
     "zk-fri-fiatshamir-rollup-weak": ("B2", "P0", "Enforce >=118b Plonky3/WHIR FRI soundness (`plonky3_fri_whir_security_policy.yaml`), Fiat-Shamir domain separation & input absorption (`fiat_shamir_transcript_hardening_policy.yaml`), multi-prover ZK-Rollup timelock (`zk_rollup_proof_aggregation_gate.yaml`), and EIP-4844 KZG DA dual-anchor (`eip4844_kzg_da_pqc_transition_policy.json`)"),
     # B3 [P1] VPN / IKE / DH / Service Mesh
-    "crypto-deprecated-dh-ike": ("B3", "P1", "Strip IKE groups 22-24 & MODP<=2048/ffdhe2048; enable RFC 8784 mandatory PPK / WireGuard PSK"),
+    "crypto-deprecated-dh-ike": ("B3", "P1", "Strip IKE groups 22-24 & MODP<=2048/ffdhe2048 (MODP-3072+ fallback, not ECP-384); add RFC 9370 ML-KEM + RFC 8784 PPK (permit, then insist) / WireGuard PSK; SSH: ssh-rsa -> rsa-sha2-512,rsa-sha2-256"),
     "vpn-wireguard-missing-psk": ("B3", "P1", "Add mandatory 256-bit PresharedKey per WireGuard [Peer] and rotate via Rosenpass (`wireguard_hardened_psk.conf`)"),
     "vpn-openvpn-weak-crypto": ("B3", "P1", "Enforce OpenVPN 2.6+ TLS 1.3, P-384, AES-256-GCM AEAD, SHA384 & tls-crypt-v2 (`openvpn_tls13_p384_tls_crypt_v2.conf`)"),
     "mesh-mtls-permissive-or-weak": ("B3", "P1", "Enforce Istio PeerAuthentication STRICT mTLS (TLS 1.3 + X25519MLKEM768) and Cilium strict encryption (`istio_cilium_mesh_mtls_p384.yaml`)"),
@@ -7353,7 +7733,9 @@ _RULE_TO_WORKSTREAM: Dict[str, Tuple[str, str, str]] = {
     "sec-btc-extended-privkey": ("B5", "P0", "Purge Bitcoin xprv/yprv/zprv/tprv immediately, rotate compromised seed, and store strictly xpub watch-only descriptors"),
     "custody-eip7702-or-descriptor-weak": ("B5", "P1", "Migrate Taproot/P2PK descriptors to wsh(sortedmulti(2,...)) and reject EIP-7702 delegated EOAs using standalone CommitRevealCustodyGuard"),
     "custody-psbt-hsm-mpc-weak": ("B5", "P0", "Enforce PSBT v2 SIGHASH_ALL + hash-hidden outputs (`btc_psbt_airgap_signing_policy.yaml`), FIPS 140-3 L3 non-extractable Hedged ECDSA HSM (`hsm_pkcs11_hedged_ecdsa_policy.yaml`), Safe Timelock Guard (`eth_safe_timelock_guard_policy.json`), and CGGMP21/DKLs23 MPC with ZKP & identifiable abort (`mpc_threshold_ecdsa_custody_policy.yaml`)"),
+    "custody-kms-signer-eip712-weak": ("B5", "P0", "Enforce Cloud KMS HSM P-384 non-exportable keys (`cloud_kms_signing_key_policy.tf`), Bitcoin Miniscript wsh() CSV timelock vaults (`btc_miniscript_vault_policy.yaml`), Web3Signer mTLS + EIP-3076 slashing protection (`eth_web3signer_validator_policy.yaml`), and EIP-712/Permit2 guardrails (`eip712_permit2_signing_policy.json`)"),
     # B6 [P1] CBOM / OPA / K8s Fleet Governance (mapped into B4 supply-chain/governance bucket)
+    **ENTERPRISE_RULE_WORKSTREAMS,
     "governance-cbom-policy-weak": ("B4", "P1", "Enforce fail-closed CBOM governance (max_forbidden=0, max_deprecated_deadline=0, allow_unknown=false), OPA default allow := false (`opa_cbom_pqc_gate.rego`), and K8s Restricted PSS (`k8s_cronjob_cbom_fleet_audit.yaml`)"),
     "governance-admission-otel-weak": ("B4", "P0", "Enforce K8s ValidatingAdmissionPolicy `failurePolicy: Fail` & `Deny` (`k8s_validating_admission_cbom_cel.yaml`), OTel Collector TLS 1.3 mTLS (`otel_collector_cryptoshield_pipeline.yaml`), signed in-toto v1 ES384/ML-DSA-87 attestations (`in_toto_cbom_attestation_policy.json`), and strict compliance waivers (`compliance_control_matrix_cnsa2_dora_pci4.yaml`)"),
 }
@@ -7395,49 +7777,32 @@ def _split_line_and_comment(raw_line: str, *, is_properties: bool = False, is_ov
     return body, "", eol
 
 
-def _rewrite_proposal_dh_list(raw_val: str, target_dh: str, sep: str) -> Tuple[str, bool]:
-    """Replace weak/P-256 DH tokens inside comma-separated IKE/ESP proposals and deduplicate cleanly."""
-    changed = False
-    out_proposals: List[str] = []
-    for prop in raw_val.split(","):
-        p_lead = prop[: len(prop) - len(prop.lstrip())]
-        p_trail = prop[len(prop.rstrip()) :]
-        core = prop.strip()
-        if not core:
-            out_proposals.append(prop)
-            continue
-        parts = core.split(sep)
-        new_parts: List[str] = []
-        seen_lower: set = set()
-        for part in parts:
-            # Handle Libreswan `cipher-hash;dh22` or StrongSwan `cipher-hash-modp2048`
-            if sep == ";" and "-" in part and not _WEAK_VPN_DH_TOKEN_RE.match(part):
-                sub_parts = part.split("-")
-                new_sub: List[str] = []
-                for sp in sub_parts:
-                    if _WEAK_VPN_DH_TOKEN_RE.match(sp):
-                        changed = True
-                        if target_dh.lower() not in seen_lower:
-                            new_sub.append(target_dh)
-                            seen_lower.add(target_dh.lower())
-                    else:
-                        new_sub.append(sp)
-                rebuilt = "-".join(new_sub)
-                new_parts.append(rebuilt)
-                seen_lower.add(rebuilt.lower())
-            elif _WEAK_VPN_DH_TOKEN_RE.match(part):
-                changed = True
-                if target_dh.lower() not in seen_lower:
-                    new_parts.append(target_dh)
-                    seen_lower.add(target_dh.lower())
-            else:
-                if part.lower() == target_dh.lower() and target_dh.lower() in seen_lower:
-                    changed = True
+
+
+
+_IKE_DH_TARGETS = frozenset({"modp3072", "dh15"})
+
+
+def _dedupe_ike_dh_targets(value: str) -> str:
+    """Drop repeated MODP-3072 targets inside one proposal (`modp1024-modp2048` -> `modp3072`, `;dh14;dh22` -> `;dh15`).
+
+    Proposals (`,`) are kept apart; only a repeated rewrite target is removed, never any other token.
+    """
+    out = []
+    for proposal in value.split(","):
+        parts = re.split(r"([-;+])", proposal)
+        seen = False
+        kept: List[str] = []
+        for tok in parts:
+            if tok.lower() in _IKE_DH_TARGETS:
+                if seen:
+                    if kept and kept[-1] in "-;+":
+                        kept.pop()
                     continue
-                new_parts.append(part)
-                seen_lower.add(part.lower())
-        out_proposals.append(f"{p_lead}{sep.join(new_parts)}{p_trail}")
-    return ",".join(out_proposals), changed
+                seen = True
+            kept.append(tok)
+        out.append("".join(kept))
+    return ",".join(out)
 
 
 def _rewrite_ssh_token_list(
@@ -7570,6 +7935,8 @@ def _rewrite_config_line_safely(
     yaml_doc_is_dex: bool = False,
     yaml_doc_is_argocd_cm: bool = False,
     yaml_doc_is_flux: bool = False,
+    kms_res_type: str = "",
+    is_b54_custody_policy_file: bool = False,
 ) -> Tuple[str, List[str]]:
     """Apply conservative, directive-anchored Plan B rewrites preserving comments, CRLF, and unrelated flags."""
     if is_go_file or is_rust_file:
@@ -7649,11 +8016,28 @@ def _rewrite_config_line_safely(
         updated = f"{m.group(1)}TLSv1.3{m.group(3)}"
         notes.append("Enforce TLS 1.3 minimum (NSA PP-26-4956 Action 2)")
 
-    # 2. Nginx ssl_ecdh_curve -> hybrid + P-384 (only if P-256/prime256v1/X25519-only/ffdhe present)
+    # 2. Nginx ssl_ecdh_curve: ADD the RFC 10024 hybrid first and KEEP the classical fallbacks
+    #    (X25519MLKEM768:X25519:secp384r1:prime256v1). Version gate: X25519MLKEM768 needs nginx linked
+    #    against OpenSSL >= 3.5 (`nginx -V`); `nginx -t` rejects unknown group names.
     m = _NGINX_ECDH_RE.match(updated)
-    if m and re.search(r"\b(?:prime256v1|secp256r1|P-256|ffdhe2048)\b", m.group(2), re.IGNORECASE):
-        updated = f"{m.group(1)}X25519MLKEM768:secp384r1:secp521r1{m.group(3)}"
-        notes.append("Upgrade ECDH curve allowlist to RFC 10024 hybrid + P-384 interim")
+    if m:
+        groups = [g.strip() for g in m.group(2).split(":") if g.strip()]
+        lowered = {g.lower() for g in groups}
+        needs_hybrid = "x25519mlkem768" not in lowered and bool(
+            lowered & {"prime256v1", "secp256r1", "p-256", "x25519", "ffdhe2048"}
+        )
+        if needs_hybrid:
+            new_groups: List[str] = list(NGINX_HYBRID_GROUPS)
+            for g in groups:
+                canon = _NGINX_GROUP_SYNONYMS.get(g.lower(), g)
+                if canon.lower() == "ffdhe2048" or canon in new_groups:
+                    continue
+                new_groups.append(canon)
+            updated = f"{m.group(1)}{':'.join(new_groups)}{m.group(3)}"
+            notes.append(
+                "Offer X25519MLKEM768 first and keep X25519/secp384r1/prime256v1 fallbacks "
+                "(requires OpenSSL >= 3.5: check `nginx -V`, then `nginx -t`)"
+            )
 
     # 3. Apache SSLProtocol -> -all +TLSv1.3 (only if not already strictly TLSv1.3)
     m = _APACHE_SSL_PROTO_RE.match(updated)
@@ -7674,47 +8058,90 @@ def _rewrite_config_line_safely(
             updated = f"{m.group(1)}ssl-min-ver TLSv1.3 {opts}"
             notes.append("Add HAProxy ssl-min-ver TLSv1.3 while preserving existing flags")
 
-    # 5A. StrongSwan proposals ONLY (strict `=`, maps weak/P-256 DH tokens -> `ecp384` + deduplicates!)
-    m = _STRONGSWAN_PROPOSAL_RE.match(updated)
-    if m:
-        val2, changed_sw = _rewrite_proposal_dh_list(m.group(2), "ecp384", "-")
-        if changed_sw:
-            updated = f"{m.group(1)}{val2}"
-            notes.append("Replace deprecated/P-256 DH group in StrongSwan proposals with deduplicated ecp384")
+    # 5. IKE/IPsec proposals (ike=, esp=, proposals, esp_proposals, ah_proposals): MODP <= 2048 -> MODP-3072,
+    #    the non-ECC fallback. Never rewrite onto ECP-384: that moves IKE into the ECDLP family. The quantum
+    #    and ECDLP-independent layers are RFC 9370 ML-KEM additional key exchange + RFC 8784 PPK (see docs).
+    def _rewrite_ike_value(mo: "re.Match[str]") -> str:
+        val = mo.group(2)
+        # Libreswan (`ike`/`esp`/`phase2alg`) takes the dhN aliases; strongSwan proposals only know `modp3072`.
+        directive = re.search(r"(ike|esp|phase2alg|proposals|esp_proposals|ah_proposals)\s*[=:]", mo.group(1), re.I)
+        libreswan = bool(directive) and directive.group(1).lower() in {"ike", "esp", "phase2alg"}
+        val2 = _IKE_WEAK_MODP_RE.sub("modp3072", val)
+        val2 = _IKE_WEAK_DH_ALIAS_RE.sub("dh15" if libreswan else "modp3072", val2)
+        if val2 != val:
+            val2 = _dedupe_ike_dh_targets(val2)
+        return f"{mo.group(1)}{val2}"
 
-    # 5B. Libreswan ike=/esp=/phase2alg= ONLY (strict `=`, maps weak/P-256 DH tokens -> `dh20` + deduplicates!)
-    m = _LIBRESWAN_PROPOSAL_RE.match(updated)
-    if m:
-        val2, changed_ls = _rewrite_proposal_dh_list(m.group(2), "dh20", ";")
-        if changed_ls:
-            updated = f"{m.group(1)}{val2}"
-            notes.append("Replace deprecated/P-256 DH group in Libreswan ike/esp/phase2alg with deduplicated dh20")
+    ike_updated = _IKE_PROPOSAL_RE.sub(_rewrite_ike_value, updated)
+    if ike_updated != updated:
+        updated = ike_updated
+        notes.append(
+            "Replace MODP<=2048 with MODP-3072 (non-ECC fallback, not ECP-384) in IKE/ESP proposals; "
+            "add RFC 9370 ML-KEM + RFC 8784 PPK (ppk=permit/propose, insist after both peers confirm)"
+        )
+    m = re.match(r"^(\s*(?:ssl_dhparam|ssl_ecdh_curve|groups|curves)\s*[=:]?\s*)(.+)$", updated, re.IGNORECASE)
+    if m and _TLS_FFDHE2048_RE.search(m.group(2)):
+        updated = f"{m.group(1)}{_TLS_FFDHE2048_RE.sub('ffdhe3072', m.group(2))}"
+        notes.append("Replace TLS ffdhe2048 with ffdhe3072 (RFC 7919 non-ECC fallback)")
 
-    # 6A. OpenSSH signature algorithm directives ONLY: skip `-` negations & deduplicate lists!
+    # 6. OpenSSH algorithm directives ONLY: skip negation tokens (`-ssh-rsa`) & deduplicate lists!
+    #    ssh-rsa -> rsa-sha2-512,rsa-sha2-256 (same RSA keys, SHA-2 signatures; RFC 8332); ssh-dss dropped.
     m = _SSH_ALG_DIRECTIVE_RE.match(updated)
     if m:
-        rewritten_list, changed_ssh = _rewrite_ssh_token_list(
-            m.group(2),
-            _SSH_WEAK_SIG_TOKENS,
-            ("ecdsa-sha2-nistp384",),
-            cert_weak_tokens=_SSH_WEAK_CERT_SIG_TOKENS,
-            cert_replacement="ecdsa-sha2-nistp384-cert-v01@openssh.com",
-        )
-        if changed_ssh:
-            updated = f"{m.group(1)}{rewritten_list}"
-            notes.append("Replace deprecated/256-bit OpenSSH signature algorithms with deduplicated ecdsa-sha2-nistp384")
+        raw_list = m.group(2).strip()
+        if not raw_list.startswith("-"):
+            prefix_op = "+" if raw_list.startswith("+") else "^" if raw_list.startswith("^") else ""
+            tokens = [t.strip() for t in raw_list[len(prefix_op):].split(",") if t.strip()]
+            new_tokens: List[str] = []
+            changed_ssh = False
+            for tok in tokens:
+                low_tok = tok.lower()
+                if low_tok in _SSH_RSA_SHA2_REPLACEMENTS:
+                    changed_ssh = True
+                    for repl in _SSH_RSA_SHA2_REPLACEMENTS[low_tok]:
+                        if repl not in new_tokens:
+                            new_tokens.append(repl)
+                elif low_tok in _SSH_DSA_TOKENS:
+                    changed_ssh = True
+                elif tok not in new_tokens:
+                    new_tokens.append(tok)
+            if changed_ssh:
+                if not new_tokens:
+                    new_tokens = list(_SSH_RSA_SHA2_REPLACEMENTS["ssh-rsa"])
+                updated = f"{m.group(1)}{prefix_op}{','.join(new_tokens)}"
+                notes.append(
+                    "Replace SHA-1 ssh-rsa with rsa-sha2-512,rsa-sha2-256 (same RSA keys, RFC 8332) and drop ssh-dss"
+                )
 
-    # 6B. OpenSSH KexAlgorithms: upgrade weak/standalone KEX to ML-KEM-768 hybrid + sntrup761 + P-384
+    # 6b. OpenSSH KexAlgorithms: PREPEND the hybrid PQ key exchanges, keep every existing entry after them.
+    #     `+list` (append to default) and `-list` (remove from default) forms are left untouched.
     m = _SSH_KEX_DIRECTIVE_RE.match(updated)
     if m:
-        rewritten_list, changed_kex = _rewrite_ssh_token_list(
-            m.group(2),
-            _SSH_WEAK_KEX_TOKENS,
-            ("mlkem768x25519-sha256", "sntrup761x25519-sha512", "ecdh-sha2-nistp384"),
-        )
-        if changed_kex:
-            updated = f"{m.group(1)}{rewritten_list}"
-            notes.append("Upgrade OpenSSH KexAlgorithms to ML-KEM-768 hybrid + sntrup761 + ecdh-sha2-nistp384")
+        raw_list = m.group(2).strip()
+        if raw_list and raw_list[0] not in "+-":
+            prefix_op = "^" if raw_list.startswith("^") else ""
+            tokens = [t.strip() for t in raw_list[len(prefix_op):].split(",") if t.strip()]
+            present = {t.lower() for t in tokens}
+            missing = []
+            for hk in SSH_HYBRID_KEX_PREPEND:
+                aliases = {hk.lower()}
+                if hk.startswith("sntrup761x25519-sha512"):
+                    aliases.add("sntrup761x25519-sha512")
+                if not (present & aliases):
+                    missing.append(hk)
+            kept = [t for t in tokens if t.lower() not in _SSH_SHA1_KEX_TOKENS]
+            dropped_sha1 = len(kept) != len(tokens) and bool(kept)
+            if dropped_sha1:
+                tokens = kept
+            if missing or dropped_sha1:
+                updated = f"{m.group(1)}{prefix_op}{','.join(missing + tokens)}"
+                if missing:
+                    notes.append(
+                        "Prepend hybrid PQ KEX " + ",".join(missing) + " to KexAlgorithms, keeping existing entries as "
+                        "fallbacks (mlkem768x25519-sha256 needs OpenSSH >= 9.9: check `ssh -Q kex`, then `sshd -t`)"
+                    )
+                if dropped_sha1:
+                    notes.append("Drop SHA-1 key exchanges from KexAlgorithms (RFC 9142); non-SHA-1 fallbacks are kept")
 
     # 6C & 6D. OpenSSH Ciphers & MACs (strictly context-gated to SSH files to avoid touching TLS/proxy configs!)
     if is_ssh_file:
@@ -7773,12 +8200,12 @@ def _rewrite_config_line_safely(
         notes.append("Enforce Libreswan ikev2=insist (disable IKEv1 fallback)")
     m = _LIBRESWAN_PPK_WEAK_RE.match(updated)
     if m:
-        updated = f"{m.group(1)}insist{m.group(3)}"
-        notes.append("Enforce Libreswan RFC 8784 mandatory PPK (ppk=insist)")
-    m = _SWANCTL_PPK_REQ_NO_RE.match(updated)
-    if m:
-        updated = f"{m.group(1)}yes{m.group(3)}"
-        notes.append("Enforce StrongSwan RFC 8784 mandatory PPK (ppk_required = yes)")
+        updated = f"{m.group(1)}permit{m.group(3)}"
+        notes.append(
+            "Enable Libreswan RFC 8784 PPK (ppk=permit); promote to ppk=insist only after every peer confirms a PPK"
+        )
+    # strongSwan `ppk_required = no` is the permit stage; it is not flipped to `yes` automatically (that is the
+    # insist stage and drops peers without a PPK). See docs: configure `ppk_id`, confirm, then set `ppk_required = yes`.
     if is_swanctl_file:
         m = _SWANCTL_VERSION_WEAK_RE.match(updated)
         if m:
@@ -9374,16 +9801,70 @@ def _rewrite_config_line_safely(
             if kc_pkce:
                 notes.append('Upgrade Keycloak PKCE challenge method from "plain" to "S256" (Wave B4.4)')
 
-    # Rule 20, 21 & 23 (Wave B5.3 / B6.3 / B2.4): Custody, Governance & ZK Rollup/FRI/KZG Policy safe dry-run boolean guardrails
+    # Rule 26 (Wave B5.4): Multi-Cloud KMS/HSM Terraform & Bitcoin Miniscript wrapper safe dry-run diffs
+    if kms_res_type == "aws_kms_key":
+        m_aks = re.match(r'^(\s*(?:customer_master_key_spec|key_spec)\s*=\s*)"(?:ECC_NIST_P256|RSA_2048)"(\s*)$', updated, re.IGNORECASE)
+        if m_aks:
+            updated = f'{m_aks.group(1)}"ECC_NIST_P384"{m_aks.group(2)}'
+            notes.append('Upgrade AWS KMS key spec to "ECC_NIST_P384" (Wave B5.4)')
+        m_akd = re.match(r"^(\s*deletion_window_in_days\s*=\s*)([0-9]+)(\s*)$", updated, re.IGNORECASE)
+        if m_akd and int(m_akd.group(2)) < 30:
+            updated = f"{m_akd.group(1)}30{m_akd.group(3)}"
+            notes.append("Raise AWS KMS deletion_window_in_days to 30 (Wave B5.4)")
+    elif kms_res_type == "google_kms_crypto_key":
+        m_gka = re.match(r'^(\s*algorithm\s*=\s*)"(?:EC_SIGN_P256_SHA256|RSA_SIGN_PSS_2048_SHA256|RSA_SIGN_PKCS1_2048_SHA256)"(\s*)$', updated, re.IGNORECASE)
+        if m_gka:
+            updated = f'{m_gka.group(1)}"EC_SIGN_P384_SHA384"{m_gka.group(2)}'
+            notes.append('Upgrade GCP Cloud KMS signing algorithm to "EC_SIGN_P384_SHA384" (Wave B5.4)')
+        m_gkp = re.match(r'^(\s*protection_level\s*=\s*)"SOFTWARE"(\s*)$', updated, re.IGNORECASE)
+        if m_gkp:
+            updated = f'{m_gkp.group(1)}"HSM"{m_gkp.group(2)}'
+            notes.append('Upgrade GCP Cloud KMS protection_level to "HSM" (Wave B5.4)')
+    elif kms_res_type == "azurerm_key_vault_key":
+        m_akt = re.match(r'^(\s*key_type\s*=\s*)"(EC|RSA)"(\s*)$', updated, re.IGNORECASE)
+        if m_akt:
+            updated = f'{m_akt.group(1)}"{m_akt.group(2).upper()}-HSM"{m_akt.group(3)}'
+            notes.append(f'Upgrade Azure Key Vault key_type to "{m_akt.group(2).upper()}-HSM" (Wave B5.4)')
+        m_akc = re.match(r'^(\s*curve\s*=\s*)"P-?256"(\s*)$', updated, re.IGNORECASE)
+        if m_akc:
+            updated = f'{m_akc.group(1)}"P-384"{m_akc.group(2)}'
+            notes.append('Upgrade Azure Key Vault curve to "P-384" (Wave B5.4)')
+        m_ake = re.match(r"^(\s*exportable\s*=\s*)true(\s*)$", updated, re.IGNORECASE)
+        if m_ake:
+            updated = f"{m_ake.group(1)}false{m_ake.group(2)}"
+            notes.append("Enforce Azure Key Vault key exportable = false (Wave B5.4)")
+    elif kms_res_type == "azurerm_key_vault":
+        m_app = re.match(r"^(\s*purge_protection_enabled\s*=\s*)false(\s*)$", updated, re.IGNORECASE)
+        if m_app:
+            updated = f"{m_app.group(1)}true{m_app.group(2)}"
+            notes.append("Enable Azure Key Vault purge_protection_enabled = true (Wave B5.4)")
+        m_asd = re.match(r"^(\s*soft_delete_retention_days\s*=\s*)([0-9]+)(\s*)$", updated, re.IGNORECASE)
+        if m_asd and int(m_asd.group(2)) < 30:
+            updated = f"{m_asd.group(1)}90{m_asd.group(3)}"
+            notes.append("Raise Azure Key Vault soft_delete_retention_days to 90 (Wave B5.4)")
+    if is_b54_custody_policy_file and not is_json_file and not in_yaml_block_scalar:
+        m_msw = re.match(r'^(\s*["\']?descriptor_wrapper["\']?\s*:\s*)(?:"(?:tr|taproot)"|\'(?:tr|taproot)\'|tr|taproot)(\s*)$', updated, re.IGNORECASE)
+        if m_msw:
+            updated = f'{m_msw.group(1)}"wsh"{m_msw.group(2)}'
+            notes.append('Migrate Bitcoin Miniscript descriptor_wrapper from Taproot to "wsh" (Wave B5.4)')
+
+    # Rule 20, 21, 23 & 26 (Wave B5.3 / B6.3 / B2.4 / B5.4): Custody, Governance & ZK Rollup/FRI/KZG Policy safe dry-run boolean guardrails
     # Strictly string-aware for JSON (never mutates JSON string values!) and line-anchored for YAML!
-    if is_custody_policy_file or is_gov_b63_policy_file or is_zk_b24_policy_file:
-        _CUSTODY_SET_FALSE_KEYS = frozenset({
-            "key_extractable",
-            "allow_raw_hash_blind_signing",
-            "allow_delegatecall",
-            "allow_blind_eth_sign",
-            "allow_unlimited_erc20_approvals",
-        }) if is_custody_policy_file else frozenset()
+    if is_custody_policy_file or is_gov_b63_policy_file or is_zk_b24_policy_file or is_b54_custody_policy_file:
+        _CUSTODY_SET_FALSE_KEYS = (
+            frozenset({
+                "key_extractable",
+                "allow_raw_hash_blind_signing",
+                "allow_delegatecall",
+                "allow_blind_eth_sign",
+                "allow_unlimited_erc20_approvals",
+            }) if is_custody_policy_file else frozenset()
+        ) | (
+            frozenset({
+                "tls-allow-any-client",
+                "allow-raw-blind-signing",
+            }) if is_b54_custody_policy_file else frozenset()
+        )
         _CUSTODY_SET_TRUE_KEYS = (
             frozenset({
                 "post_sign_self_verify_required",
@@ -9401,6 +9882,25 @@ def _rewrite_config_line_safely(
                 "require_contract_only_safe",
                 "require_eip712_domain_chain_id_binding",
             }) if is_custody_policy_file else frozenset()
+        ) | (
+            frozenset({
+                "forbid_taproot_keypath",
+                "require_bip388_wallet_policy_registration",
+                "require_hardened_derivation_paths",
+                "require_distinct_hardware_vendors",
+                "require_csv_relative_timelock",
+                "forbid_address_reuse",
+                "forbid_non_standard_miniscript",
+                "slashing-protection-enabled",
+                "require_domain_chain_id",
+                "require_non_zero_verifying_contract",
+                "forbid_unlimited_approvals",
+                "forbid_blind_eth_sign",
+                "forbid_set_approval_for_all",
+                "forbid_delegatecall_typed_data",
+                "forbid_eip7702_authorization_signing",
+                "require_spender_allowlist",
+            }) if is_b54_custody_policy_file else frozenset()
         ) | (
             frozenset({
                 "forbid_unsigned_envelopes",
@@ -9473,17 +9973,26 @@ def _rewrite_config_line_safely(
                     pos_j += 1
             if changed_f or changed_t:
                 updated = "".join(out_chunks)
-                _pol_tag = "ZK/FRI/Rollup/KZG policy (Wave B2.4)" if is_zk_b24_policy_file else "custody/governance policy (Wave B5.3/B6.3)"
+                _pol_tag = (
+                    "EIP-712/custody policy (Wave B5.4)"
+                    if is_b54_custody_policy_file
+                    else ("ZK/FRI/Rollup/KZG policy (Wave B2.4)" if is_zk_b24_policy_file else "custody/governance policy (Wave B5.3/B6.3)")
+                )
                 if changed_f:
                     notes.append(f"Harden {_pol_tag} guardrail to fail-closed false")
                 if changed_t:
                     notes.append(f"Harden {_pol_tag} guardrail to fail-closed true")
         elif not in_yaml_block_scalar:
             # YAML: strictly line-start anchored & outside `|`/`>` block scalars so doc prose is NEVER mutated!
-            _pol_tag = "ZK/FRI/Rollup/KZG policy (Wave B2.4)" if is_zk_b24_policy_file else "custody/governance policy (Wave B5.3/B6.3)"
+            _pol_tag = (
+                "Miniscript/Web3Signer custody policy (Wave B5.4)"
+                if is_b54_custody_policy_file
+                else ("ZK/FRI/Rollup/KZG policy (Wave B2.4)" if is_zk_b24_policy_file else "custody/governance policy (Wave B5.3/B6.3)")
+            )
             if _CUSTODY_SET_FALSE_KEYS:
+                _cf_pat = "|".join(re.escape(k) for k in sorted(_CUSTODY_SET_FALSE_KEYS))
                 _cf_yaml = re.compile(
-                    r'^(\s*(?:-\s+)?(?:"(?:' + "|".join(sorted(_CUSTODY_SET_FALSE_KEYS)) + r')"|\'(?:' + "|".join(sorted(_CUSTODY_SET_FALSE_KEYS)) + r')\'|(?:' + "|".join(sorted(_CUSTODY_SET_FALSE_KEYS)) + r'))\s*:\s*)(?:true|yes|on)(\s*)$',
+                    r'^(\s*(?:-\s+)?(?:"(?:' + _cf_pat + r')"|\'(?:' + _cf_pat + r')\'|(?:' + _cf_pat + r'))\s*:\s*)(?:true|yes|on)(\s*)$',
                     re.IGNORECASE,
                 )
                 m_cfy = _cf_yaml.match(updated)
@@ -9493,8 +10002,9 @@ def _rewrite_config_line_safely(
                 updated = f"{m_cfy.group(1)}false{m_cfy.group(2)}"
                 notes.append(f"Harden {_pol_tag} guardrail to fail-closed false")
             elif _CUSTODY_SET_TRUE_KEYS:
+                _ct_pat = "|".join(re.escape(k) for k in sorted(_CUSTODY_SET_TRUE_KEYS))
                 _ct_yaml = re.compile(
-                    r'^(\s*(?:-\s+)?(?:"(?:' + "|".join(sorted(_CUSTODY_SET_TRUE_KEYS)) + r')"|\'(?:' + "|".join(sorted(_CUSTODY_SET_TRUE_KEYS)) + r')\'|(?:' + "|".join(sorted(_CUSTODY_SET_TRUE_KEYS)) + r'))\s*:\s*)(?:false|no|off)(\s*)$',
+                    r'^(\s*(?:-\s+)?(?:"(?:' + _ct_pat + r')"|\'(?:' + _ct_pat + r')\'|(?:' + _ct_pat + r'))\s*:\s*)(?:false|no|off)(\s*)$',
                     re.IGNORECASE,
                 )
                 m_cty = _ct_yaml.match(updated)
@@ -9513,6 +10023,10 @@ _RULE_TO_STANDARD_FALLBACK: Dict[str, str] = {
     "enterprise-runtime-tls-weak": "tlsv1.2",
     "cloud-gateway-or-dotnet-tls-weak": "tlsv1.2",
     "edge-certmgr-gateway-etcd-weak": "cloudflare-ssl-not-strict",
+    "enterprise-tls-verification-disabled": "tlsv1.2",
+    "enterprise-cleartext-channel": "tlsv1.2",
+    "ibm-mq-tls-weak": "tlsv1.2",
+    "api-gateway-jwt-mtls-weak": "hs256",
     "crypto-forbidden-symmetric-cipher": "aes-256-ecb",
     "ecc-p256-standalone": "p-256",
     "ecc-binary-or-legacy-curve": "p-192",
@@ -9553,6 +10067,7 @@ _RULE_TO_STANDARD_FALLBACK: Dict[str, str] = {
     "sec-btc-extended-privkey": "compromised-private-key",
     "custody-eip7702-or-descriptor-weak": "secp256k1",
     "custody-psbt-hsm-mpc-weak": "secp256k1",
+    "custody-kms-signer-eip712-weak": "secp256k1",
     "governance-cbom-policy-weak": "cbom-policy-fail-open",
     "governance-admission-otel-weak": "k8s-vap-failure-policy-ignore",
 }
@@ -9583,9 +10098,87 @@ def _match_finding_to_standard(finding: Dict[str, Any]) -> Optional[Dict[str, An
     return match_standard_algorithm(fallback) if fallback else None
 
 
+STRONGSWAN_59_TEMPLATE = "patches/industry_plan_b/b3_vpn_ipsec/strongswan_rfc8784_ppk_swanctl.conf"
+STRONGSWAN_60_TEMPLATE = "patches/industry_plan_b/b3_vpn_ipsec/strongswan6_mlkem_ppk_swanctl.conf"
+_STRONGSWAN_VER_RE = re.compile(r"\b(\d+)\.(\d+)(?:\.(\d+))?\b")
+
+
+def _parse_semver_tuple(raw: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    m = _STRONGSWAN_VER_RE.search(raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or "0"))
+
+
+def detect_strongswan_version(swanctl_bin: Optional[str] = None) -> Optional[Tuple[int, int, int]]:
+    """Safely detect local strongSwan version via `swanctl --version` (filtering relative PATH entries)."""
+    import os as _os
+    import shutil as _shutil
+
+    if swanctl_bin is None:
+        raw_path = _os.environ.get("PATH", "")
+        safe_path = _os.pathsep.join(
+            seg for seg in raw_path.split(_os.pathsep) if seg and _os.path.isabs(seg)
+        )
+        swanctl_bin = _shutil.which("swanctl", path=safe_path)
+    if not swanctl_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [swanctl_bin, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or ""))[:4096]
+    return _parse_semver_tuple(out)
+
+
+def select_strongswan_template(
+    ike_version_hint: Optional[str] = None,
+    detected_version: Optional[Tuple[int, int, int]] = None,
+) -> Dict[str, Any]:
+    """Option B planner rule: pick strongSwan 6.0+ ML-KEM+PPK template only when >= 6.0 is confirmed,
+    otherwise fall back safely to the 5.9 LTS-compatible PPK template (never discards connections on 5.9.x)."""
+    source = "fallback_default_5_9"
+    ver: Optional[Tuple[int, int, int]] = None
+    if ike_version_hint is not None:
+        ver = _parse_semver_tuple(ike_version_hint)
+        source = "ike_version_hint" if ver is not None else "invalid_hint_fallback_5_9"
+    elif detected_version is not None:
+        ver = detected_version
+        source = "detected_swanctl"
+
+    if ver is not None and ver[0] >= 6:
+        return {
+            "template": STRONGSWAN_60_TEMPLATE,
+            "version_tier": "strongswan-6.0+",
+            "resolved_version": f"{ver[0]}.{ver[1]}.{ver[2]}",
+            "source": source,
+            "mlkem_active": True,
+            "ppk_required": True,
+            "note": "strongSwan >= 6.0 confirmed: RFC 9370 ke1_mlkem1024 + mandatory RFC 8784 PPK (syntax per strongSwan 6.0 docs; validate with `swanctl --load-conns`).",
+        }
+    return {
+        "template": STRONGSWAN_59_TEMPLATE,
+        "version_tier": "strongswan-5.9-lts",
+        "resolved_version": f"{ver[0]}.{ver[1]}.{ver[2]}" if ver is not None else "unknown",
+        "source": source,
+        "mlkem_active": False,
+        "ppk_required": True,
+        "note": "Safe 5.9 LTS default (Ubuntu 24.04 / Debian 12 / RHEL 9): ecp384 + mandatory RFC 8784 PPK (no `ke1_` token). Upgrade to `strongswan6_mlkem_ppk_swanctl.conf` once on strongSwan >= 6.0.",
+    }
+
+
 def generate_industry_remediation_plan(
     target_dir: Path,
     custody_manifest: Optional[Path] = None,
+    ike_version_hint: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Scan any repository and produce a prioritized Plan B (B1–B5) remediation plan + safe dry-run diffs.
 
@@ -9593,6 +10186,12 @@ def generate_industry_remediation_plan(
     """
     if not target_dir.exists() or not target_dir.is_dir():
         raise ValueError(f"target_dir does not exist or is not a directory: {target_dir}")
+
+    detected_swan = detect_strongswan_version() if ike_version_hint is None else None
+    strongswan_selection = select_strongswan_template(
+        ike_version_hint=ike_version_hint,
+        detected_version=detected_swan,
+    )
 
     cfg_rep = audit_config_directory(target_dir)
     bn_rep = audit_bn254_directory(target_dir)
@@ -9774,8 +10373,18 @@ def generate_industry_remediation_plan(
                 )
             )
         )
-        # Keep `.json` scoped strictly to Wave B5.3 custody, Wave B6.3 governance, Wave B2.4 ZK DA, Wave B3.4 Consul & Wave B4.4 Keycloak JSON configs!
-        if is_json_file and not (is_custody_policy_file or is_gov_b63_policy_file or is_zk_b24_policy_file or is_consul_json_probe or is_keycloak_json_probe):
+        is_b54_custody_policy_file = (
+            path.suffix.lower() in {".yaml", ".yml", ".json"}
+            and bool(
+                re.search(
+                    r"(?:BitcoinMiniscriptVaultPolicy|socrateai\.eip712_permit2_signing_policy/v1|forbid_taproot_keypath|require_bip388_wallet_policy_registration|min_recovery_timelock_blocks|bip48_derivation_template|slashing-protection-enabled|tls-allow-any-client|allow-raw-blind-signing|require_domain_chain_id|forbid_unlimited_approvals|forbid_blind_eth_sign|forbid_set_approval_for_all|forbid_delegatecall_typed_data|forbid_eip7702_authorization_signing)",
+                    custody_probe_text,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        # Keep `.json` scoped strictly to Wave B5.3/B5.4 custody, Wave B6.3 governance, Wave B2.4 ZK DA, Wave B3.4 Consul & Wave B4.4 Keycloak JSON configs!
+        if is_json_file and not (is_custody_policy_file or is_b54_custody_policy_file or is_gov_b63_policy_file or is_zk_b24_policy_file or is_consul_json_probe or is_keycloak_json_probe):
             continue
         is_swanctl = path.name.lower() == "swanctl.conf" or (
             bool(re.search(r"\bconnections\s*\{", full_orig, re.IGNORECASE))
@@ -9891,6 +10500,7 @@ def generate_industry_remediation_plan(
         yaml_doc_is_dex_by_lineno: Dict[int, bool] = {}
         yaml_doc_is_argocd_cm_by_lineno: Dict[int, bool] = {}
         yaml_doc_is_flux_by_lineno: Dict[int, bool] = {}
+        yaml_doc_is_b54_by_lineno: Dict[int, bool] = {}
         yaml_block_scalar_lines: set = set()
         if path.suffix.lower() in {".yml", ".yaml"}:
             active_for_yaml = [
@@ -10025,6 +10635,16 @@ def generate_industry_remediation_plan(
                     )
                 )
                 doc_is_flux_repo = doc_is_flux and doc_kind in ("ocirepository", "gitrepository", "helmrepository", "bucket")
+                doc_is_b54 = (
+                    doc_kind == "bitcoinminiscriptvaultpolicy"
+                    or bool(
+                        re.search(
+                            r"^\s*['\"]?(?:forbid_taproot_keypath|require_bip388_wallet_policy_registration|min_recovery_timelock_blocks|bip48_derivation_template|slashing-protection-enabled|tls-allow-any-client|allow-raw-blind-signing|slashing-protection-db-url|tls-known-clients-file)['\"]?\s*:",
+                            doc_text_rw,
+                            re.IGNORECASE | re.MULTILINE,
+                        )
+                    )
+                )
                 for ev_lineno, ev_path, ev_val, ev_is_item in doc_evs:
                     yaml_events_by_lineno.setdefault(ev_lineno, []).append((ev_path, ev_val, ev_is_item))
                     yaml_doc_kind_by_lineno[ev_lineno] = doc_kind
@@ -10043,6 +10663,7 @@ def generate_industry_remediation_plan(
                     yaml_doc_is_dex_by_lineno[ev_lineno] = doc_is_dex
                     yaml_doc_is_argocd_cm_by_lineno[ev_lineno] = doc_is_argocd_cm
                     yaml_doc_is_flux_by_lineno[ev_lineno] = doc_is_flux_repo
+                    yaml_doc_is_b54_by_lineno[ev_lineno] = doc_is_b54
                     if ev_is_item and ev_val.strip().strip("\"'").strip().lower() == "tlsv1.3":
                         yaml_paths_with_tls13.add(ev_path)
         is_ovpn_file = (
@@ -10495,6 +11116,10 @@ def generate_industry_remediation_plan(
                 yaml_doc_is_dex=yaml_doc_is_dex_by_lineno.get(idx + 1, False),
                 yaml_doc_is_argocd_cm=yaml_doc_is_argocd_cm_by_lineno.get(idx + 1, False),
                 yaml_doc_is_flux=yaml_doc_is_flux_by_lineno.get(idx + 1, False),
+                kms_res_type=line_hcl_res,
+                is_b54_custody_policy_file=(
+                    is_b54_custody_policy_file if is_json_file else yaml_doc_is_b54_by_lineno.get(idx + 1, False)
+                ),
             )
             new_lines.append(rewritten)
             for n in line_notes:
@@ -10539,7 +11164,7 @@ def generate_industry_remediation_plan(
 
     return {
         "plan": "SocrateAI-CryptoShield-Industry-Plan-B",
-        "version": "1.2.0-standard-matcher",
+        "version": "1.3.0-planner-recommendations",
         "mode": "DRY_RUN_READ_ONLY",
         "target_dir": target_dir.name,
         "total_findings": sum(w["findings"] for w in workstreams_out),
@@ -10547,6 +11172,7 @@ def generate_industry_remediation_plan(
         "p1_findings": sum(w["p1_findings"] for w in workstreams_out),
         "workstreams": workstreams_out,
         "standard_algorithm_matches": std_matches_sorted,
+        "strongswan_template_selection": strongswan_selection,
         "dry_run_patch_diffs_count": len(dry_run_diffs),
         "dry_run_patch_diffs": dry_run_diffs,
         "custody_migration_plan": custody_plan,
@@ -10629,7 +11255,11 @@ def audit_live_tls_endpoint(
     cipher_m = re.search(r"(?m)^\s*Cipher\s*:\s*([^\s,\r\n]+)", session_block) or re.search(
         r"(?m)^New,\s*TLSv[0-9.]+,\s*Cipher\s+is\s+([^\s,\r\n]+)", post_certs
     )
-    kex_m = re.search(r"(?m)^Server Temp Key:\s*([^\r\n]+)", post_certs)
+    # OpenSSL < 3.5 prints "Server Temp Key:", OpenSSL >= 3.5 prints "Peer Temp Key:" and, for
+    # TLS 1.3, may print "Negotiated TLS1.3 group:" instead. Accept all three line-anchored forms.
+    kex_m = re.search(
+        r"(?m)^(?:Server Temp Key|Peer Temp Key|Negotiated TLS1\.3 group):\s*([^\r\n]+)", post_certs
+    )
 
     protocol = proto_m.group(1) if proto_m else "UNKNOWN"
     cipher = cipher_m.group(1) if cipher_m else "UNKNOWN"

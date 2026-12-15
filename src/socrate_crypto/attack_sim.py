@@ -30,6 +30,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ._optional import require_numpy
 from .classical_models import _affine_add, _affine_scalar_mul
 from .tls_pki_auditor import audit_pem_chain
 
@@ -583,7 +584,8 @@ def sim_tls13_and_ikev2_downgrade_vs_runux_ebpf() -> Dict[str, object]:
         inspect_tls_handshake_pp26_4956,
     )
 
-    # 1. Downgraded TLS 1.3 ServerHello selecting standalone P-256 (0x0017) & ClientHello offering ffdhe2048 (0x0100)
+    # 1. Downgraded TLS 1.3 ServerHello selecting standalone P-256 (0x0017) & a ClientHello offering only
+    #    ffdhe2048 (0x0100) + P-384, i.e. no hybrid group (dropped for the missing hybrid option, not the offer)
     tls_downgrade_sh = build_tls_handshake_record(2, [], key_share_group=0x0017, tls_version=0x0304)
     tls_legacy_ch = build_tls_handshake_record(1, [0x0100, 0x0018], key_share_group=0x0018, tls_version=0x0304)
     # 2. Hardened TLS 1.3 ClientHello, ServerHello & HelloRetryRequest with RFC 10024 X25519MLKEM768 (0x11ec)
@@ -734,7 +736,7 @@ def sim_minicirg_scanner_blinding_negative_control() -> Dict[str, object]:
 
 def sim_timing_leak_dudect_and_firewall_spray_anomaly() -> Dict[str, object]:
     """Attack 10 (Wave 4): Secret-dependent timing side-channel + TLS/IKEv2 downgrade spray vs. Mini-CIRG anomaly engine."""
-    import numpy as np
+    np = require_numpy("socrate_crypto.attack_sim (timing-leak simulation)")
     from .mini_cirg import analyze_firewall_telemetry_anomalies, detect_timing_leakage_welch
 
     rng = np.random.default_rng(20261211)

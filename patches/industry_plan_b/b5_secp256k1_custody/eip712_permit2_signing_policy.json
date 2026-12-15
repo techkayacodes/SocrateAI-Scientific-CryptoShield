@@ -1,0 +1,21 @@
+{
+  "schema": "socrateai.eip712_permit2_signing_policy/v1",
+  "epistemic_basis": {
+    "quantum_margin": "PEER_REVIEWED (arXiv:2603.28846)",
+    "signing_standard": "OFFICIAL_POLICY (EIP-712, EIP-2612, Permit2, EIP-7702 Defense)"
+  },
+  "require_domain_chain_id": true,
+  "require_non_zero_verifying_contract": true,
+  "forbid_unlimited_approvals": true,
+  "max_permit_deadline_seconds": 3600,
+  "max_permit2_expiration_seconds": 86400,
+  "forbid_blind_eth_sign": true,
+  "forbid_set_approval_for_all": true,
+  "forbid_delegatecall_typed_data": true,
+  "forbid_eip7702_authorization_signing": true,
+  "require_spender_allowlist": true,
+  "allowed_spenders": [
+    "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+    "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+  ]
+}
