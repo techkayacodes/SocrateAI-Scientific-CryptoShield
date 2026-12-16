@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from ._bip39_english import BIP39_INDEX, bip39_checksum_valid
 from .enterprise_estate_rules import scan_enterprise_estate
+from .estate_mesh_db_rules import scan_mesh_db_kms_estate
 
 
 @dataclass(frozen=True)
@@ -2992,8 +2993,37 @@ def _scan_tail_window(ctx: _ScanContext, path: Path, rel: Path, head: bytes, tai
     return True
 
 
-def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]] = None) -> Dict[str, object]:
-    """Scan code, configuration, and binary key-container files for ECC/PQC & secret-leakage issues."""
+_SCANNER_FP_CACHE: Optional[str] = None
+
+
+def _scanner_cache_fingerprint() -> str:
+    """Return a 16-hex SHA-256 fingerprint of the active scanner rule modules so any rule edit invalidates cached entries."""
+    global _SCANNER_FP_CACHE
+    if _SCANNER_FP_CACHE is not None:
+        return _SCANNER_FP_CACHE
+    h = hashlib.sha256()
+    pkg_dir = Path(__file__).resolve().parent
+    for fname in ("tls_pki_auditor.py", "enterprise_estate_rules.py", "estate_mesh_db_rules.py"):
+        p = pkg_dir / fname
+        if p.is_file():
+            h.update(fname.encode("utf-8"))
+            h.update(p.read_bytes())
+    _SCANNER_FP_CACHE = h.hexdigest()[:16]
+    return _SCANNER_FP_CACHE
+
+
+def audit_config_directory(
+    target_dir: Path,
+    ignore_dirs: Optional[Sequence[str]] = None,
+    *,
+    include_files: Optional[Sequence[str]] = None,
+    cache_dir: Optional[Path] = None,
+) -> Dict[str, object]:
+    """Scan code, configuration, and binary key-container files for ECC/PQC & secret-leakage issues.
+
+    Optional `include_files`: restrict scan to these relative POSIX paths (used by `--changed-since`).
+    Optional `cache_dir`: persist per-file SHA-256 scan results strictly outside `target_dir`.
+    """
     skip = set(ignore_dirs or (".git", "__pycache__", ".venv", "node_modules"))
     findings: List[AuditFinding] = []
     files_scanned = 0
@@ -3001,6 +3031,43 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
     ignore_patterns = _load_cryptoshieldignore(target_dir)
     inline_suppressions: Dict[Tuple[str, int], Tuple[str, str]] = {}
     pr4_ctx = _ScanContext()
+
+    include_set: Optional[set] = (
+        {Path(p).as_posix().lstrip("./") for p in include_files}
+        if include_files is not None
+        else None
+    )
+
+    root_resolved = target_dir.resolve()
+    cache_data: Optional[Dict[str, Any]] = None
+    cache_path: Optional[Path] = None
+    cache_fp = ""
+    cache_hits = 0
+    cache_misses = 0
+    cache_dirty = False
+    if cache_dir is not None:
+        from .user_rex import reject_symlink_components
+
+        cdir = Path(cache_dir)
+        reject_symlink_components(cdir)
+        cdir_res = cdir.resolve()
+        if cdir_res == root_resolved or cdir_res.is_relative_to(root_resolved):
+            raise ValueError("cache_dir must be outside target_dir so scanned repositories stay read-only")
+        cache_fp = _scanner_cache_fingerprint()
+        cache_path = cdir / f"scan_cache_{cache_fp}.json"
+        cache_data = {}
+        if cache_path.is_file() and not cache_path.is_symlink():
+            try:
+                loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("version") == 1
+                    and loaded.get("scanner_fp") == cache_fp
+                    and isinstance(loaded.get("files"), dict)
+                ):
+                    cache_data = loaded["files"]
+            except (OSError, ValueError, TypeError):
+                cache_data = {}
 
     compiled_rules = [
         (rule_id, sev, std, re.compile(pattern, re.IGNORECASE), summary, remediation)
@@ -3013,10 +3080,12 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
         re.IGNORECASE,
     )
 
-    root_resolved = target_dir.resolve()
     for path in sorted(target_dir.rglob("*")):
         rel = path.relative_to(target_dir)
+        rel_posix = rel.as_posix()
         if any(part in skip for part in rel.parts):
+            continue
+        if include_set is not None and rel_posix not in include_set:
             continue
         if path.is_symlink():
             try:
@@ -3093,6 +3162,33 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                 files_scanned += 1
             _flush_pr4(pr4_ctx, findings)
             continue
+
+        cache_cur_rel: Optional[str] = None
+        cache_cur_sha = ""
+        cache_record_start = len(findings)
+        file_rfc_found = False
+        if cache_data is not None:
+            file_sha = hashlib.sha256(head + tail).hexdigest()
+            cached_entry = cache_data.get(rel_posix)
+            if (
+                isinstance(cached_entry, dict)
+                and cached_entry.get("sha256") == file_sha
+                and cached_entry.get("size") == size
+            ):
+                cache_hits += 1
+                files_scanned += 1
+                if cached_entry.get("rfc"):
+                    rfc10024_hybrid_found = True
+                for item in cached_entry.get("inline_suppressions", []):
+                    if isinstance(item, list) and len(item) == 2 and isinstance(item[1], list) and len(item[1]) == 2:
+                        inline_suppressions[(rel_posix, int(item[0]))] = (str(item[1][0]), str(item[1][1]))
+                for fd in cached_entry.get("findings", []):
+                    if isinstance(fd, dict):
+                        findings.append(AuditFinding(**fd))
+                continue
+            cache_misses += 1
+            cache_cur_rel = rel_posix
+            cache_cur_sha = file_sha
 
         raw = head
         text = raw.decode("utf-8", errors="ignore")
@@ -3258,6 +3354,7 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
             # H1 fix: Only count RFC 10024 hybrid when present in non-comment active directives!
             if active and rfc10024_re.search(active):
                 rfc10024_hybrid_found = True
+                file_rfc_found = True
 
             # M3 fix: Track dedicated multiline YAML/JSON algorithm deny-list blocks ONLY (never blind unrelated keys!)
             in_multiline_jwt_deny = False
@@ -3315,6 +3412,7 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                             cf_origin_tls12_only_re.match(active_chunk)
                             or _MONGO_DISABLED_PROTOS_RE.match(active_chunk)
                             or _POSTFIX_TLS_PROTOCOLS_RE.match(active_chunk)
+                            or re.search(r"\b(?:ssl_min_protocol_version|tls_version)\b\s*[:=]", active_chunk, re.IGNORECASE)
                         ):
                             continue
                         if rule_id == "crypto-weak-hash" and _SSH_MAC_NEGATION_RE.match(active_chunk):
@@ -4233,6 +4331,18 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                 str(rel), name_lower, ext_lower, active_lines,
                 lambda **kw: findings.append(AuditFinding(**kw)),
                 string_masked_lines=c_string_masked_lines,
+            )
+            flagged_db_lines = [
+                int(f.location.rsplit(":", 1)[1])
+                for f in findings
+                if f.rule_id == "data-tier-tls-or-auth-weak"
+                and f.location.startswith(f"{rel}:")
+                and f.location.rsplit(":", 1)[1].isdigit()
+            ]
+            scan_mesh_db_kms_estate(
+                str(rel), name_lower, ext_lower, active_lines,
+                lambda **kw: findings.append(AuditFinding(**kw)),
+                already_flagged_db_lines=flagged_db_lines,
             )
 
             # Wave B1.2: Enterprise & Top OSS Runtimes (Go crypto/tls, Rust rustls/reqwest, Java/Spring Boot, Elasticsearch/OpenSearch, Postfix)
@@ -14344,6 +14454,29 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                                 )
                             )
 
+        if cache_data is not None and cache_cur_rel is not None:
+            cache_data[cache_cur_rel] = {
+                "sha256": cache_cur_sha,
+                "size": size,
+                "rfc": bool(file_rfc_found),
+                "inline_suppressions": [
+                    [ln, [v[0], v[1]]]
+                    for (rf, ln), v in inline_suppressions.items()
+                    if rf == cache_cur_rel
+                ],
+                "findings": [asdict(f) for f in findings[cache_record_start:]],
+            }
+            cache_dirty = True
+
+    if cache_data is not None and cache_dirty and cache_path is not None:
+        from .siem_governance import atomic_write_text
+
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            cache_path,
+            json.dumps({"version": 1, "scanner_fp": cache_fp, "files": cache_data}, separators=(",", ":")) + "\n",
+        )
+
     # REX-002, RT-B33-08, RT-B53-05, RT-B63-H4, Wave B1.4, Wave B2.4, Wave B3.4, Wave B4.4 & Wave B5.4 (RT-B54-L1-C8): Non-suppressible CRITICAL tokens!
     _NON_SUPPRESSIBLE_TOKENS = frozenset({
         "azure-vpn-hardcoded-shared-key",
@@ -14363,6 +14496,7 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
         "flux-oci-insecure-registry",
         "cloud-kms-key-exportable",
         "cloud-kms-wildcard-policy",
+        "kms-policy-wildcard-principal",
         "btc-miniscript-untimelocked-recovery",
         "web3signer-tls-allow-any-client",
         "web3signer-slashing-protection-disabled",
@@ -14406,7 +14540,7 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
             continue
         active_findings.append(f)
 
-    return {
+    result: Dict[str, object] = {
         "epistemic_tag": "OFFICIAL_POLICY",
         "target_directory": str(target_dir),
         "files_scanned": files_scanned,
@@ -14420,3 +14554,6 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
         },
         "findings": [asdict(f) for f in active_findings],
     }
+    if cache_dir is not None:
+        result["cache_stats"] = {"hits": cache_hits, "misses": cache_misses, "scanner_fp": cache_fp}
+    return result
