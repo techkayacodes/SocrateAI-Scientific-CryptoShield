@@ -29,8 +29,24 @@ BUNDLE_ROOT="$STAGE_DIR/SocrateAI-CryptoShield-fast-restart"
 mkdir -p "$BUNDLE_ROOT/bin"
 
 echo "[1/5] Creating complete Git bundle (all branches & tags)..."
-git -C "$ROOT_DIR" bundle create "$BUNDLE_ROOT/repo.bundle" --all
-git -C "$ROOT_DIR" bundle verify "$BUNDLE_ROOT/repo.bundle" >/dev/null
+if [[ "$(git -C "$ROOT_DIR" rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
+  echo "  Shallow git repository detected — synthesizing self-contained snapshot bundle from HEAD..."
+  BRANCH_NAME="$(git -C "$ROOT_DIR" symbolic-ref --short HEAD 2>/dev/null || echo main)"
+  HEAD_MSG="$(git -C "$ROOT_DIR" log -1 --pretty=%B)"
+  SNAP_WORK="$STAGE_DIR/shallow_work"
+  mkdir -p "$SNAP_WORK"
+  git -C "$ROOT_DIR" archive --format=tar HEAD | tar -xf - -C "$SNAP_WORK"
+  git -C "$SNAP_WORK" init --quiet -b "$BRANCH_NAME"
+  git -C "$SNAP_WORK" config user.name "SocrateAI Fast-Restart Snapshot"
+  git -C "$SNAP_WORK" config user.email "fast-restart@local"
+  git -C "$SNAP_WORK" add -A
+  git -C "$SNAP_WORK" commit --no-gpg-sign --quiet -m "$HEAD_MSG"
+  git -C "$SNAP_WORK" bundle create "$BUNDLE_ROOT/repo.bundle" --all
+  git -C "$SNAP_WORK" bundle verify "$BUNDLE_ROOT/repo.bundle" >/dev/null
+else
+  git -C "$ROOT_DIR" bundle create "$BUNDLE_ROOT/repo.bundle" --all
+  git -C "$ROOT_DIR" bundle verify "$BUNDLE_ROOT/repo.bundle" >/dev/null
+fi
 
 echo "[2/5] Creating clean workspace source snapshot (excluding .git, target/, caches & secret files)..."
 tar -C "$ROOT_DIR" \

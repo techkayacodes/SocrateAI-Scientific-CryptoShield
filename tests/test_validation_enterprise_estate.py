@@ -186,8 +186,95 @@ class TestEnterpriseEstateRules(unittest.TestCase):
         self.assertEqual(sev["authorized-key-rsa-1024"], "HIGH")
         self.assertEqual(sev["authorized-key-rsa-2048"], "MEDIUM")
         self.assertEqual(sev["kms-rsa_2048"], "MEDIUM")
+        self.assertEqual(sev["kong-auth-anonymous-fallback"], "MEDIUM")
         for rule_id, value in ENTERPRISE_RULE_WORKSTREAMS.items():
             self.assertEqual(_RULE_TO_WORKSTREAM[rule_id], value)
+
+    def test_apigee_jwt_algorithm_emits_single_gateway_finding(self) -> None:
+        """PR #9 review note: Apigee <Algorithm>HS256</Algorithm> should not also emit duplicate jwt-legacy-256-alg."""
+        findings = _scan([("gw/vj_hs256.xml", "<VerifyJWT name='VJ-HS'><Algorithm>HS256</Algorithm></VerifyJWT>\n")])
+        rules = [f["rule_id"] for f in findings]
+        self.assertEqual(rules, ["api-gateway-jwt-mtls-weak"])
+
+    def test_kong_anonymous_suppressed_with_paired_acl_and_medium_without(self) -> None:
+        """PR #9 review note: Kong `anonymous:` + `acl` in the same plugins block is suppressed; unpaired is MEDIUM."""
+        paired = (
+            "_format_version: '3.0'\n"
+            "services:\n"
+            "  - name: mixed-svc\n"
+            "    url: https://mixed.internal\n"
+            "    plugins:\n"
+            "      - name: mtls-auth\n"
+            "        config:\n"
+            "          anonymous: guest-user\n"
+            "      - name: acl\n"
+            "        config:\n"
+            "          allow: [admins, guests]\n"
+            "  - name: open-svc\n"
+            "    url: https://open.internal\n"
+            "    plugins:\n"
+            "      - name: mtls-auth\n"
+            "        config:\n"
+            "          anonymous: open-guest\n"
+        )
+        hits = [f for f in _scan([("gw/kong_acl.yaml", paired)]) if f["matched_token"] == "kong-auth-anonymous-fallback"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "MEDIUM")
+        self.assertIn("open-guest", hits[0]["summary"])
+
+    def test_python_docstrings_masked_for_weak_hash_while_runtime_and_secrets_caught(self) -> None:
+        """PR #10 Flask run note: docstrings mentioning hashlib.sha1 do not false-trigger; runtime calls & secrets still do."""
+        flask_like = (
+            '"""Session helpers; legacy docs mention hashlib.sha1 and MD5."""\n'
+            "import hashlib\n"
+            "class SecureCookieSessionInterface:\n"
+            '    """The default digest_method was historically ``hashlib.sha1``."""\n'
+            "    digest_method = staticmethod(hashlib.sha1)\n"
+            '    """Attribute docstring also mentioning ``hashlib.sha1``."""\n'
+            "    def make_legacy(self):\n"
+            '        """Function docstring mentioning hashlib.md5."""\n'
+            '        return hashlib.new("sha1")\n'
+        )
+        hits = [f for f in _scan([("src/sessions.py", flask_like)]) if f["rule_id"] == "crypto-weak-hash"]
+        lines = sorted(int(f["location"].rsplit(":", 1)[1]) for f in hits)
+        # Only lines 5 (`hashlib.sha1`) and 9 (`hashlib.new("sha1")`) — NOT docstrings on lines 1, 4, 6, 8!
+        self.assertEqual(lines, [5, 9])
+
+        # Raw secrets inside a docstring MUST still trigger (secret scanners run on unmasked text)
+        leak_in_doc = (
+            '"""Accidentally pasted key:\n'
+            "-----BEGIN EC PRIVATE KEY-----\n"
+            "MHcCAQEEIA0123456789abcdef0123456789abcdef0123456789abcdef012345\n"
+            "-----END EC PRIVATE KEY-----\n"
+            '"""\n'
+        )
+        sec_hits = [f for f in _scan([("src/leak_doc.py", leak_in_doc)]) if f["rule_id"].startswith("sec-")]
+        self.assertTrue(sec_hits, "Secrets inside Python docstrings must remain fail-closed!")
+
+    def test_darwin_os_root_symlink_ancestor_handling(self) -> None:
+        """PR #9/#10 macOS note: root-owned /tmp and /var -> private/... ancestors allowed on darwin; user symlinks still rejected."""
+        from unittest import mock
+        from socrate_crypto import user_rex
+
+        with tempfile.TemporaryDirectory() as td:
+            real_dir = Path(td).resolve()
+            evil_link = real_dir / "evil_sym"
+            evil_link.symlink_to(real_dir)
+            # User-created symlinks are ALWAYS refused even on darwin
+            with mock.patch.object(user_rex.sys, "platform", "darwin"):
+                with self.assertRaises(ValueError):
+                    user_rex.reject_symlink_components(evil_link / "out.json")
+                # Simulated Apple APFS /var -> private/var root-owned ancestor
+                fake_st = mock.Mock(st_uid=0)
+                with mock.patch.object(user_rex.os, "lstat", return_value=fake_st), \
+                     mock.patch.object(user_rex.os, "readlink", return_value="private/var"):
+                    self.assertTrue(user_rex._is_darwin_os_root_symlink(Path("/var")))
+                    self.assertFalse(user_rex._is_darwin_os_root_symlink(Path("/var/evil")))
+                # Non-root uid must NEVER be allowed
+                nonroot_st = mock.Mock(st_uid=501)
+                with mock.patch.object(user_rex.os, "lstat", return_value=nonroot_st), \
+                     mock.patch.object(user_rex.os, "readlink", return_value="private/var"):
+                    self.assertFalse(user_rex._is_darwin_os_root_symlink(Path("/var")))
 
 
 if __name__ == "__main__":

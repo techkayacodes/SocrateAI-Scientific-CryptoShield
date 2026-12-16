@@ -18,6 +18,7 @@ import ipaddress
 import json
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
@@ -127,10 +128,30 @@ _REX_ID_RE = re.compile(r"^REX-\d{3,6}$")
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
+_DARWIN_OS_ROOT_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
+
+
+def _is_darwin_os_root_symlink(candidate: Path) -> bool:
+    """Return True only for Apple APFS root-owned compatibility symlinks (/tmp, /var, /etc -> private/...)."""
+    if sys.platform != "darwin":
+        return False
+    cstr = str(candidate)
+    if cstr not in _DARWIN_OS_ROOT_SYMLINKS:
+        return False
+    try:
+        st = os.lstat(cstr)
+        target = os.readlink(cstr).lstrip("/")
+    except OSError:
+        return False
+    return st.st_uid == 0 and target == f"private{cstr}"
+
+
 def reject_symlink_components(path: Path) -> None:
     """Walk `path` and every ancestor directory, refusing any symlink component fail-closed (M2)."""
     for candidate in (path, *path.parents):
         if candidate.is_symlink():
+            if candidate != path and _is_darwin_os_root_symlink(candidate):
+                continue
             raise ValueError(f"Refusing symlink path or symlinked ancestor directory: {path.name}")
 
 
