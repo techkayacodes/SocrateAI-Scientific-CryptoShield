@@ -29,6 +29,16 @@ class TestWorkflowPins(unittest.TestCase):
                 with self.subTest(workflow=wf.name):
                     self.assertNotIn("write", m.group(1))
 
+    def test_raw_github_script_fetches_are_commit_sha_pinned(self) -> None:
+        for wf in WORKFLOWS:
+            for url in re.findall(r"https://raw\.githubusercontent\.com/[^\s\"'|]+", wf.read_text()):
+                with self.subTest(workflow=wf.name, url=url):
+                    self.assertRegex(
+                        url,
+                        r"^https://raw\.githubusercontent\.com/[\w.-]+/[\w.-]+/[0-9a-f]{40}/",
+                        f"Unpinned raw.githubusercontent.com fetch in {wf.name}: {url}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

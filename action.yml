@@ -33,7 +33,7 @@ inputs:
     description: Baseline JSON written with `socrate-crypto quick-protect --write-baseline`. Only new findings fail the job.
     default: ""
   upload-sarif:
-    description: Upload SARIF to GitHub code scanning (needs `security-events: write`; skipped on fork PRs without it).
+    description: "Upload SARIF to GitHub code scanning (needs `security-events: write`; skipped on fork PRs without it)."
     default: "true"
   python-version:
     description: Python used to run the tool (3.11+).

@@ -12,6 +12,7 @@ source/config files against:
 
 from __future__ import annotations
 
+import ast
 import base64
 import fnmatch
 import hashlib
@@ -21,6 +22,7 @@ import math
 import re
 import subprocess
 import tempfile
+import warnings
 import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -152,7 +154,7 @@ CONFIG_AUDIT_RULES: Sequence[Tuple[str, str, str, str, str, str]] = (
         "crypto-weak-hash",
         "MEDIUM",
         "CNSA 2.0 / FIPS 180-4",
-        r"\b(?:MessageDigest\.getInstance\(\s*['\"](?:MD5|MD2|SHA-?1)|DigestUtils\.(?:md5|sha1|sha)(?:Hex)?|(?:MD5|SHA1)\.Create|(?:MD5|SHA1)(?:CryptoServiceProvider|Managed)|hashlib\.md5|hashlib\.sha1|hashlib\.new\(['\"](?:md5|sha1)['\"]\)|createHash\(['\"](?:md5|sha1)['\"]\)|sha1WithRSAEncryption|ecdsa-with-SHA1|hmac-sha1)\b",
+        r"\b(?:MessageDigest\.getInstance\(\s*['\"](?:MD5|MD2|SHA-?1)|DigestUtils\.(?:md5|sha1|sha)(?:Hex)?|(?:MD5|SHA1)\.Create|(?:MD5|SHA1)(?:CryptoServiceProvider|Managed)|hashlib\.md5|hashlib\.sha1|hashlib\.new\(\s*['\"](?:md5|sha-?1)['\"]\s*\)|createHash\(\s*['\"](?:md5|sha-?1)['\"]\s*\)|sha1WithRSAEncryption|ecdsa-with-SHA1|hmac-sha1)(?![A-Za-z0-9_])",
         "Weak hash algorithm (MD5/SHA-1) detected in cryptographic context.",
         "Use SHA-384 or SHA-512 (CNSA 2.0) or SHA-256 minimum for non-NSS applications.",
     ),
@@ -1530,6 +1532,61 @@ def is_postfix_protocol_value_weak(raw_val: str) -> bool:
     if has_min_tls13:
         return False
     return not required_excl.issubset(excl_toks)
+
+
+_APIGEE_XML_JWT_ALG_LINE_RE = re.compile(
+    r"<\s*Algorithm\s*>\s*(?:HS256|RS256|ES256|PS256|none)\s*<\s*/\s*Algorithm\s*>",
+    re.IGNORECASE,
+)
+
+
+def _mask_python_docstrings(text: str, all_lines: Sequence[str]) -> Optional[List[str]]:
+    """Blank bare Python docstring statements (PEP 257 module/class/function + Sphinx attribute docstrings).
+
+    Uses stdlib ``ast.parse`` so runtime string literals (assignments, function calls, lists, dicts,
+    returns) remain 100% intact. Raw secret detectors still scan the unmasked source lines.
+    Returns ``None`` on syntax errors (fail-open to normal line scanning).
+    """
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(text)
+    except (SyntaxError, ValueError, TypeError):
+        return None
+    spans: List[Tuple[int, int, int, int]] = []
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if not isinstance(body, list):
+            continue
+        for stmt in body:
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+                and stmt.lineno is not None
+                and stmt.end_lineno is not None
+                and stmt.col_offset is not None
+                and stmt.end_col_offset is not None
+            ):
+                spans.append((stmt.lineno, stmt.col_offset, stmt.end_lineno, stmt.end_col_offset))
+    if not spans:
+        return None
+    out_bytes = [ln.encode("utf-8") for ln in all_lines]
+    n_lines = len(out_bytes)
+    for s_ln, s_col, e_ln, e_col in spans:
+        if s_ln < 1 or e_ln > n_lines:
+            continue
+        if s_ln == e_ln:
+            b = out_bytes[s_ln - 1]
+            out_bytes[s_ln - 1] = b[:s_col] + (b" " * max(0, e_col - s_col)) + b[e_col:]
+        else:
+            b_start = out_bytes[s_ln - 1]
+            out_bytes[s_ln - 1] = b_start[:s_col] + (b" " * max(0, len(b_start) - s_col))
+            for mid in range(s_ln, e_ln - 1):
+                out_bytes[mid] = b""
+            b_end = out_bytes[e_ln - 1]
+            out_bytes[e_ln - 1] = (b" " * min(e_col, len(b_end))) + b_end[e_col:]
+    return [b.decode("utf-8", errors="replace") for b in out_bytes]
 
 
 def _scan_c_style_lines(
@@ -3063,6 +3120,12 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                 is_rust=(file_ext_l == ".rs"),
                 is_csharp=(file_ext_l == ".cs"),
             )
+        py_docstring_masked_lines: Optional[List[str]] = (
+            _mask_python_docstrings(text, all_lines) if file_ext_l == ".py" else None
+        )
+        is_apigee_jwt_xml = file_ext_l == ".xml" and (
+            "<verifyjwt" in text.lower() or "<generatejwt" in text.lower()
+        )
 
         # Also detect multiline-wrapped headerless Base64 ASN.1 private keys & multiline BIP-39 JSON/YAML arrays
         b64_run_start = 0
@@ -3173,8 +3236,13 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
             if c_comment_stripped_lines is not None:
                 active = c_comment_stripped_lines[lineno - 1]
             else:
+                line_for_active = (
+                    py_docstring_masked_lines[lineno - 1]
+                    if py_docstring_masked_lines is not None
+                    else line
+                )
                 active = _strip_line_comment(
-                    line,
+                    line_for_active,
                     is_properties=(path.suffix.lower() == ".properties"),
                     is_ovpn=is_ovpn_config_file,
                 )
@@ -3249,6 +3317,8 @@ def audit_config_directory(target_dir: Path, ignore_dirs: Optional[Sequence[str]
                             continue
                         if rule_id in ("jwt-unsafe-alg-policy", "jwt-legacy-256-alg"):
                             if in_multiline_jwt_deny:
+                                continue
+                            if is_apigee_jwt_xml and _APIGEE_XML_JWT_ALG_LINE_RE.search(active_chunk):
                                 continue
                             scan_target = jwt_masked_chunk
                         else:

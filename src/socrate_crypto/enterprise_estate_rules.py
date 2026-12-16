@@ -223,6 +223,9 @@ def scan_enterprise_estate(
     kong_plugin_ind = -1
     kong_plugin_dash = False  # plugin opened by a `- name:` list item (its keys sit deeper than the dash)
     kong_jwt = {"line": 0, "exp": False, "flagged": False}
+    kong_plugins_ind = -1
+    kong_scope_has_acl = False
+    kong_scope_anons: List[Tuple[int, str, str]] = []
 
     def close_kong_plugin() -> None:
         """Kong's jwt plugin verifies no registered claim by default: without `exp` in claims_to_verify,
@@ -235,6 +238,18 @@ def scan_enterprise_estate(
         kong_plugin = ""
         kong_plugin_ind = -1
         kong_jwt.update(line=0, exp=False, flagged=False)
+
+    def flush_kong_plugins_scope() -> None:
+        """Emit buffered Kong `anonymous:` fallbacks at MEDIUM unless paired with an `acl` plugin in the same scope."""
+        nonlocal kong_plugins_ind, kong_scope_has_acl
+        if kong_scope_anons and not kong_scope_has_acl:
+            for a_line, a_plugin, a_val in kong_scope_anons:
+                emit("api-gateway-jwt-mtls-weak", "MEDIUM", "Kong Gateway Auth Hardening",
+                     a_line, f"Kong `{a_plugin}` plugin configures `anonymous: {a_val}` fallback without a paired `acl` plugin (verify unauthenticated fallback is intended).",
+                     "kong-auth-anonymous-fallback")
+        kong_scope_anons.clear()
+        kong_scope_has_acl = False
+        kong_plugins_ind = -1
 
     def flush_kv() -> None:
         if not kv_block:
@@ -397,11 +412,23 @@ def scan_enterprise_estate(
             ind_k = len(act) - len(act.lstrip(" "))
             if kong_plugin and (ind_k <= kong_plugin_ind if kong_plugin_dash else ind_k < kong_plugin_ind):
                 close_kong_plugin()
+            if re.match(r"^\s*plugins\s*:\s*$", act):
+                close_kong_plugin()
+                flush_kong_plugins_scope()
+                kong_plugins_ind = ind_k
+            elif kong_plugins_ind >= 0 and (
+                ind_k < kong_plugins_ind
+                or (ind_k == kong_plugins_ind and not act.lstrip().startswith("-"))
+            ):
+                close_kong_plugin()
+                flush_kong_plugins_scope()
             m_kp = _KONG_PLUGIN_NAME_RE.match(act)
             if m_kp:
                 close_kong_plugin()
                 pname = m_kp.group(1).lower()
-                if pname in {"jwt", "mtls-auth"}:
+                if pname == "acl":
+                    kong_scope_has_acl = True
+                elif pname in {"jwt", "mtls-auth"}:
                     kong_plugin = pname
                     kong_plugin_ind = ind_k
                     kong_plugin_dash = act.lstrip().startswith("-")
@@ -416,9 +443,7 @@ def scan_enterprise_estate(
                          "kong-mtls-skip-consumer-lookup")
                 m_kanon = _KONG_ANON_FALLBACK_RE.match(act)
                 if m_kanon and m_kanon.group(1).lower() not in {"null", "none", "~", "false"}:
-                    emit("api-gateway-jwt-mtls-weak", "HIGH", "Kong Gateway Auth Hardening",
-                         lineno, f"Kong `{kong_plugin}` plugin configures `anonymous: {m_kanon.group(1)}` fallback (unauthenticated bypass on auth failure).",
-                         "kong-auth-anonymous-fallback")
+                    kong_scope_anons.append((lineno, kong_plugin, m_kanon.group(1)))
                 if kong_plugin == "jwt" and (_KONG_CLAIMS_EMPTY_RE.match(act) or _KONG_MAX_EXP_ZERO_RE.match(act)):
                     kong_jwt["flagged"] = True
                     emit("api-gateway-jwt-mtls-weak", "HIGH", "RFC 8725 / Kong Gateway JWT Hardening",
@@ -510,3 +535,4 @@ def scan_enterprise_estate(
                              lineno, f"authorized_keys grants access to a {bits}-bit RSA key.", f"authorized-key-rsa-{bits}")
     flush_kv()
     close_kong_plugin()
+    flush_kong_plugins_scope()
