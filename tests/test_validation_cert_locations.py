@@ -91,6 +91,29 @@ class TestCertificateFindingLocations(unittest.TestCase):
         self.assertEqual(len(prints), 2)
 
 
+@unittest.skipUnless(shutil.which("openssl"), "openssl is required to mint test certificates")
+class TestKeystoreCertificateFindingLocation(unittest.TestCase):
+    """A certificate read from a PKCS#12 truststore is named `<store>#keystore`, next to the PEM file it came from."""
+
+    def test_quick_protect_names_the_truststore(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            repo = base / "repo"
+            (repo / "ks").mkdir(parents=True)
+            crt, p12 = repo / "ks" / "legacy.crt", repo / "ks" / "truststore.p12"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(base / "k.key"),
+                            "-out", str(crt), "-days", "2", "-subj", "/CN=legacy.example"],
+                           check=True, capture_output=True)
+            mk = subprocess.run(["openssl", "pkcs12", "-export", "-nokeys", "-in", str(crt), "-out", str(p12),
+                                 "-passout", "pass:changeit"], capture_output=True)
+            if mk.returncode != 0 or not p12.is_file():
+                self.skipTest("this openssl cannot write a certificate-only PKCS#12 store")
+            r = _cli("quick-protect", "--dir", str(repo), "--skip-doctor", "--skip-feed", "--fail-on", "none")
+            self.assertEqual(r.returncode, 0, r.stderr[-800:])
+            srcs = {f["location"].split("[", 1)[0] for f in json.loads(r.stdout)["certificate_findings"]}
+            self.assertEqual(srcs, {"ks/legacy.crt", "ks/truststore.p12#keystore"})
+
+
 class TestSarifCertificateLocationParsing(unittest.TestCase):
     def test_certificate_location_formats(self) -> None:
         self.assertEqual(_parse_sarif_location("k8s/s.yaml:12#tls.crt[cert#0:CN=a.example]"), ("k8s/s.yaml", 12))
