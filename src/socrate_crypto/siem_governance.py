@@ -650,9 +650,12 @@ def _parse_sarif_location(location_raw: Any) -> Tuple[str, int]:
             break
         loc = dec
     loc = loc.replace("\\", "/")
+    # Certificate findings: `path[:line][#member][cert#N:CN=...]`. Drop the certificate suffix; the line may then sit
+    # before the member fragment (`k8s/s.yaml:7#tls.crt`). The fragment itself is stripped below.
+    loc = re.sub(r"\[cert#[^\]]*\]$", "", loc) or "unknown"
     uri = loc
     line_num = 1
-    m_line = re.search(r":(-?\d+)$", loc)
+    m_line = re.search(r":(-?\d+)$", loc) or re.search(r":(-?\d+)(?=#[^/:]*$)", loc)
     if m_line:
         uri = loc[: m_line.start()] or "unknown"
         parsed_ln = int(m_line.group(1))

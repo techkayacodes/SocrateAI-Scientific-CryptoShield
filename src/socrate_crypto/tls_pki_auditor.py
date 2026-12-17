@@ -420,13 +420,17 @@ def _classify_cert_key(curve_or_bits: str) -> Tuple[str, Optional[int]]:
     return ("DISALLOWED_OR_UNKNOWN", None)
 
 
-def audit_pem_chain(pem_path: Union[Path, str]) -> Dict[str, object]:
-    """Audit an X.509 PEM certificate chain (Path or inline PEM string) using a strict allowlist (Chrome 164 & NSA PP-26-4956)."""
+def audit_pem_chain(pem_path: Union[Path, str], label: Optional[str] = None) -> Dict[str, object]:
+    """Audit an X.509 PEM certificate chain (Path or inline PEM string) using a strict allowlist (Chrome 164 & NSA PP-26-4956).
+
+    `label` names the source of inline PEM text (e.g. `k8s/tls.yaml:7#tls.crt` or `ks/store.p12#keystore`) so that
+    findings point at the file that holds the certificate instead of `inline.pem`.
+    """
     if isinstance(pem_path, str):
         if "-----BEGIN " in pem_path:
             pem_text = pem_path
-            chain_label = "inline.pem"
-            chain_file_repr = "inline.pem"
+            chain_label = label or "inline.pem"
+            chain_file_repr = label or "inline.pem"
         else:
             p_obj = Path(pem_path)
             pem_text = p_obj.read_text(encoding="utf-8")
