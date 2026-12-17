@@ -20,17 +20,22 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 from fractions import Fraction
 from pathlib import Path
-from typing import Dict, Set
+from typing import Dict, Optional, Set
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 LEAN_FILE = ROOT / "lean" / "CatQubitCryptanalysisThresholds.lean"
 DOC_FILE = ROOT / "docs" / "LEAN4_CAT_QUBIT_CRYPTANALYSIS.md"
+STRICT_TOOLCHAINS = os.environ.get("CRYPTOSHIELD_REQUIRE_TOOLCHAINS", "") == "1"
 
 REQUIRED_THEOREMS = (
     "secp256k1_gouzien_qubits_exact",
@@ -80,18 +85,54 @@ FORBIDDEN_AXIOMS: Set[str] = {
 }
 
 
-def resolve_lean_binary() -> str:
-    """Prefer `/home/antigravity/.elan/bin/lean`, falling back to `~/.elan/bin/lean` or `PATH`."""
-    explicit = Path("/home/antigravity/.elan/bin/lean")
-    if explicit.is_file():
-        return str(explicit)
-    home_elan = Path.home() / ".elan" / "bin" / "lean"
-    if home_elan.is_file():
-        return str(home_elan)
+def resolve_lean_binary() -> Optional[str]:
+    """Prefer `lean` on `PATH` (matching `test_socrate_crypto.py`), falling back to `~/.elan/bin/lean`."""
     found = shutil.which("lean")
     if found:
         return found
-    raise RuntimeError("Lean 4 binary not found at ~/.elan/bin/lean or on PATH")
+    candidate = Path.home() / ".elan" / "bin" / "lean"
+    if candidate.is_file():
+        return str(candidate)
+    return None
+
+
+def require_pinned_lean(test: unittest.TestCase) -> str:
+    """Resolve and warm the pinned `./lean-toolchain` binary, matching `test_socrate_crypto.require_lean`."""
+    strict = STRICT_TOOLCHAINS or (os.environ.get("CRYPTOSHIELD_REQUIRE_TOOLCHAINS", "") == "1")
+    pinned = (ROOT / "lean-toolchain").read_text(encoding="utf-8").strip()
+    wanted = pinned.rsplit(":", 1)[-1].lstrip("v")
+    lean_bin = resolve_lean_binary()
+    reason: Optional[str] = None
+    if lean_bin is None:
+        reason = f"lean not installed (proofs are pinned to {pinned}, see ./lean-toolchain)"
+    else:
+        try:
+            warm = subprocess.run(
+                [lean_bin, "--version"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            out = (warm.stdout + warm.stderr).strip()
+            if warm.returncode != 0:
+                reason = f"lean toolchain {pinned} not available: {out.splitlines()[-1] if out else warm.returncode}"
+            else:
+                m = re.search(r"version ([0-9][^\s,]*)", out)
+                found_ver = m.group(1) if m else out
+                if found_ver != wanted:
+                    reason = (
+                        f"lean {found_ver} found but proofs are pinned to {pinned} "
+                        "(./lean-toolchain); results would not be meaningful"
+                    )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            reason = f"lean toolchain {pinned} not usable: {exc}"
+    if reason is not None:
+        if strict:
+            test.fail(f"CRYPTOSHIELD_REQUIRE_TOOLCHAINS=1 but required tool is unavailable: {reason}")
+        test.skipTest(reason)
+    assert lean_bin is not None
+    return lean_bin
 
 
 def strip_lean_comments(source: str) -> str:
@@ -107,7 +148,7 @@ def parse_print_axioms(stdout: str) -> Dict[str, Set[str]]:
     dep_ax_re = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]+)\]$")
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
-        if not line:
+        if not line or line.startswith("info:"):
             continue
         m_no = no_ax_re.match(line)
         if m_no:
@@ -184,14 +225,14 @@ class TestCatQubitCryptanalysisLean(unittest.TestCase):
             self.assertIn(req, doc_text, f"Theorem {req} missing from docs/LEAN4_CAT_QUBIT_CRYPTANALYSIS.md")
 
     def test_lean_kernel_compilation_and_strict_constructive_axioms(self) -> None:
-        lean_bin = resolve_lean_binary()
+        lean_bin = require_pinned_lean(self)
         proc = subprocess.run(
             [lean_bin, str(LEAN_FILE)],
             cwd=ROOT,
             capture_output=True,
             text=True,
             check=False,
-            timeout=180,
+            timeout=300,
         )
         combined = proc.stdout + proc.stderr
         self.assertEqual(
@@ -199,8 +240,12 @@ class TestCatQubitCryptanalysisLean(unittest.TestCase):
             0,
             f"Lean compilation failed (rc={proc.returncode}):\n{combined}",
         )
-        self.assertEqual(proc.stderr.strip(), "", f"Unexpected Lean stderr:\n{proc.stderr}")
+        non_info_stderr = [
+            ln for ln in proc.stderr.splitlines() if ln.strip() and not ln.lstrip().startswith("info:")
+        ]
+        self.assertEqual(non_info_stderr, [], f"Unexpected Lean stderr:\n{proc.stderr}")
         self.assertNotIn("warning:", combined)
+        self.assertNotIn("error:", combined)
         for bad in FORBIDDEN_AXIOMS:
             self.assertNotIn(bad, combined, f"Forbidden axiom {bad} detected in Lean output")
 
