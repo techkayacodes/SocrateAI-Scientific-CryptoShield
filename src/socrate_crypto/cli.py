@@ -638,7 +638,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             cert_audits = []
             for rel_path, pem_text in _iter_certificate_sources(args.dir):
                 try:
-                    res = audit_pem_chain(pem_text)
+                    res = audit_pem_chain(pem_text, label=rel_path)
                 except (ValueError, OSError) as exc:
                     cert_audits.append({"file": rel_path, "error": str(exc)})
                     continue

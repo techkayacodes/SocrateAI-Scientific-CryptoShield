@@ -76,7 +76,7 @@ def _audit_dir_certificates(target_dir: Path) -> Tuple[List[Dict[str, Any]], Lis
     flat_findings: List[Dict[str, Any]] = []
     for rel_path, pem_text in _iter_certificate_sources(target_dir):
         try:
-            res = audit_pem_chain(pem_text)
+            res = audit_pem_chain(pem_text, label=rel_path)
         except (ValueError, OSError, UnicodeDecodeError, subprocess.SubprocessError) as exc:
             cert_audits.append({"file": rel_path, "error": sanitize_doctor_text(str(exc))})
             continue
