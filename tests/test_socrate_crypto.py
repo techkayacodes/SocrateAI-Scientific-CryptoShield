@@ -1417,11 +1417,11 @@ class TestWave4MiniCirgAndSdk(unittest.TestCase):
             )
             l_bad = _verify_lean_dir_zero_sorry(t / "lean_cheat")
             self.assertFalse(l_bad["passed"])
-            # Real repo lean/ directory (5 constructive proofs) MUST PASS with the pinned toolchain
+            # Real repo lean/ directory (6 constructive proofs) MUST PASS with the pinned toolchain
             if lean_unavailable_reason() is None:
                 l_ok = _verify_lean_dir_zero_sorry(ROOT / "lean")
                 self.assertTrue(l_ok["passed"], l_ok)
-                self.assertEqual(l_ok["files_checked"], 5)
+                self.assertEqual(l_ok["files_checked"], 6)
             elif STRICT_TOOLCHAINS:
                 self.fail(f"CRYPTOSHIELD_REQUIRE_TOOLCHAINS=1 but {lean_unavailable_reason()}")
 
