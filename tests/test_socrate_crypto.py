@@ -3867,7 +3867,7 @@ class TestV2ReleaseDockerCloudAndTrustDocs(unittest.TestCase):
         self.assertIn("MIT License", lic_txt)
         self.assertIn("Permission is hereby granted, free of charge", lic_txt)
         pyproject_txt = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "2.25.0"', pyproject_txt)
+        self.assertIn(f'version = "{__import__("socrate_crypto").__version__}"', pyproject_txt)
         # numpy is an optional extra, never a hard runtime dependency
         self.assertIn('sim = ["numpy>=1.24"]', pyproject_txt)
         self.assertIn("dependencies = []", pyproject_txt)

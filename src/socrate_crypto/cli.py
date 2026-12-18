@@ -93,6 +93,7 @@ from .standard_matcher import (
     standard_matrix_to_markdown,
 )
 from .quick_protect import render_quick_protect_markdown, run_quick_protect
+from .rule_catalog import list_rule_ids, render_rule_explanation
 from ._data import DEFAULT_THREAT_FEED, resolve_data_file
 from .threat_feed import (
     MAX_FEED_BYTES,
@@ -563,7 +564,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "quick-protect",
         help="One-command OSS & Enterprise quick protection: preflight, full config+cert+secret audit, CycloneDX 1.6 CBOM, non-lockout dry-run diffs, version-matched Plan B templates & staged rollout bundle.",
     )
-    p_qp.add_argument("--dir", type=Path, required=True, help="Target repository/config directory to analyze (strictly read-only).")
+    p_qp.add_argument("--dir", type=Path, default=None, help="Target repository/config directory to analyze (strictly read-only; required unless --explain is used).")
+    p_qp.add_argument("--explain", metavar="RULE_ID", default=None, help="Explain why a rule matches, how to fix it, and how to suppress it (skips scanning).")
     p_qp.add_argument(
         "--profile",
         choices=["oss", "enterprise"],
@@ -599,6 +601,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                       "(all findings are still reported; secret/key-leak rules are never baselined).")
     p_qp.add_argument("--write-baseline", type=Path, help="Record the current findings as a baseline JSON (commit it to adopt incrementally).")
     p_qp.add_argument("--sarif-out", type=Path, help="Write SARIF 2.1.0 for GitHub/GitLab code scanning (new findings only with --baseline).")
+    p_qp.add_argument("--changed-since", metavar="GIT_REF", default=None, help="Scan only files modified since GIT_REF plus untracked files (fast pre-commit / PR mode).")
+    p_qp.add_argument("--cache-dir", type=Path, default=None, help="Optional per-file SHA-256 cache directory outside --dir to speed up repeat scans.")
+    p_qp.add_argument("--drift-out", type=Path, default=None, help="Write a structured one-issue-per-new-finding drift JSON report (pair with --baseline).")
+
+    p_exp = sub.add_parser(
+        "explain",
+        help="Explain why a CryptoShield rule matches, how to remediate it, known false-positive notes, and suppression syntax.",
+    )
+    p_exp.add_argument("rule_id", nargs="?", default=None, help="Rule ID to explain (e.g. crypto-weak-hash, service-mesh-mtls-weak).")
+    p_exp.add_argument("--list", action="store_true", help="List all explainable rule IDs.")
+    p_exp.add_argument("--format", choices=["text", "json"], default="text", help="Output format: 'text' (Markdown, default) or 'json'.")
 
     args = parser.parse_args(argv)
 
@@ -1303,7 +1316,41 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 2
 
+    if args.command == "explain":
+        try:
+            if args.list or not args.rule_id:
+                ids = list_rule_ids()
+                if args.format == "json":
+                    print(json.dumps({"rule_count": len(ids), "rules": ids}, indent=2))
+                else:
+                    print(f"Explainable CryptoShield rules ({len(ids)}):")
+                    for rid in ids:
+                        print(f"  - {rid}")
+                return 0
+            print(render_rule_explanation(args.rule_id, fmt=args.format), end="")
+            return 0
+        except KeyError as exc:
+            print(json.dumps({"tool": "SocrateAI-CryptoShield-Explain", "error": str(exc.args[0])}, indent=2), file=sys.stderr)
+            return 2
+
     if args.command == "quick-protect":
+        if args.explain:
+            try:
+                fmt_exp = "json" if args.format == "json" else "text"
+                print(render_rule_explanation(args.explain, fmt=fmt_exp), end="")
+                return 0
+            except KeyError as exc:
+                print(
+                    json.dumps({"tool": "SocrateAI-CryptoShield-Quick-Protect", "error": str(exc.args[0])}, indent=2),
+                    file=sys.stderr,
+                )
+                return 2
+        if args.dir is None:
+            print(
+                json.dumps({"tool": "SocrateAI-CryptoShield-Quick-Protect", "error": "--dir is required unless --explain RULE_ID is provided"}, indent=2),
+                file=sys.stderr,
+            )
+            return 2
         try:
             rep = run_quick_protect(
                 args.dir,
@@ -1316,6 +1363,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 baseline=args.baseline,
                 write_baseline=args.write_baseline,
                 sarif_out=args.sarif_out,
+                changed_since=args.changed_since,
+                cache_dir=args.cache_dir,
+                drift_out=args.drift_out,
             )
             if args.format == "md":
                 print(render_quick_protect_markdown(rep))

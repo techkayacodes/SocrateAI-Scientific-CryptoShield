@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to **SocrateAI-Scientific-CryptoShield** are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning for rule changes:
+
+- **Minor (`vX.Y+1.0`)**: New detection rule, stricter severity/policy, or new CLI feature.
+- **Patch (`vX.Y.Z+1`)**: False-positive fix, crash/portability fix, or finding-location correction.
+- **Baseline Regeneration Notice**: Highlighted explicitly whenever finding locations or fingerprints change so `--baseline` users know to re-run `--write-baseline`.
+
+---
+
+## [Unreleased]
+
+### Added
+- **Modular `socrate_crypto.rules` Package (Monolith Split Wave 1):** Extracted X.509 certificate & live TLS auditing (`rules/pki_x509.py`) and binary/ASN.1/PKCS#12/BIP-39 secret inspection (`rules/binary_secrets.py`) out of `tls_pki_auditor.py` (`-861` lines) with 100% backward-compatible re-exports and SHA-256 cache fingerprinting across the split modules.
+- **Weekly OSS Precision & Speed Benchmark (`precision_benchmark.py`, `scripts/oss_precision_benchmark.py`, `.github/workflows/oss-precision-benchmark.yml`):** Curated 25-repository OSS benchmark corpus + offline labeled ground-truth precision/recall gate (`>= 98%` precision, `0` FPs).
+
+### Fixed
+- **JS/TS JSDoc Comment False Positives:** Enabled multiline `/* ... */` / `/** ... */` comment stripping on `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` files before active code rules while keeping runtime string literals and fail-closed `sec-*` secret checks intact.
+
+---
+
+## [2.25.1] — 2026-12-16
+
+> **Baseline Regeneration Notice:** PR #13 changes certificate finding locations from `inline.pem[cert#N:...]` to the real source path (`pki/legacy.crt[cert#0:...]`, `k8s/tls.yaml:7#tls.crt[cert#0:...]`, `ks/store.p12#keystore[cert#0:...]`). Baselines written with `v2.25.0` that contain certificate findings will report those certificate findings as *new* once after upgrading. Regenerate your baseline with:
+> ```bash
+> socrate-crypto quick-protect --dir . --write-baseline .cryptoshield-baseline.json
+> ```
+
+### Added
+- **PyPI Trusted Publishing & Signed Releases (`.github/workflows/release.yml`):** Tag-triggered (`v*.*.*`) workflow publishing wheels/sdists to PyPI via OIDC Trusted Publishing (zero API tokens), attaching GitHub Artifact Build Provenance attestations and the project's CycloneDX 1.6 SBOM + `SHA256SUMS.txt` to each GitHub Release.
+- **Rule Explainability (`rule_catalog.py`):** Declarative `RuleRecord` catalog + `socrate-crypto explain <rule_id>` and `socrate-crypto quick-protect --explain <rule_id>` showing why a rule matches, how to fix it, known false-positive notes, and suppression syntax (including fail-closed `sec-*` non-suppressibility).
+- **Commit-Speed Scanning (`--changed-since`, `--cache-dir`):**
+  - `quick-protect --changed-since <git-ref>` scans only files added/modified since `<git-ref>` plus untracked files for fast pre-commit/PR checks (while CI on `main` runs full scans).
+  - `quick-protect --cache-dir <dir>` enables deterministic per-file SHA-256 caching (strictly outside `target_dir`, invalidated automatically on rule or file changes).
+- **Drift Export (`--drift-out`):** `quick-protect --baseline <file> --drift-out <file>` writes a structured per-new-finding drift report ready for automated issue creation when newly weak endpoints appear.
+- **Modular Estate Coverage (`src/socrate_crypto/estate_mesh_db_rules.py`):**
+  - `service-mesh-mtls-weak`: Istio `PeerAuthentication` (`PERMISSIVE` / `DISABLE`), `DestinationRule` (`tls.mode: DISABLE`), and Linkerd `all-unauthenticated` / `unauthenticated: {}`.
+  - `database-server-tls-weak`: PostgreSQL `ssl = off` / `ssl_min_protocol_version` `< TLSv1.3` and MySQL/MariaDB `require_secure_transport = OFF` / legacy `tls_version`.
+  - `cloud-kms-hsm-policy-weak`: Terraform & Pulumi Cloud KMS/HSM disabled rotation (`enable_key_rotation = false` / `enableKeyRotation: false`), wildcard `Principal: "*"` + `kms:*` policies, and Pulumi quantum-vulnerable RSA-2048/P-256 specs.
+- **Governance & Documentation:** [`ROADMAP.md`](ROADMAP.md), one-page [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`.github/CODEOWNERS`](.github/CODEOWNERS), and SHA-pinned OpenSSF Scorecard workflow ([`.github/workflows/scorecard.yml`](.github/workflows/scorecard.yml)).
+
+### Fixed
+- **Certificate Source Locations (PR #13):** `quick-protect --dir`, `audit-pki --dir`, SARIF exports, and baseline fingerprints now report the actual certificate file, Kubernetes manifest line + key, or Java keystore path instead of `inline.pem`.
+- **Main CI & Dependabot (PR #12):** Quoted `action.yml` line 36 (`security-events: write`) so Dependabot and GitHub Actions parse it cleanly; fixed shallow-clone `git bundle` exit `128` in `scripts/backup_fast_restart.sh`; pinned `elan-init.sh` to an immutable commit SHA.
+- **False Positives & Dead Regex Branches (PR #12):** Added stdlib `ast`-based Python docstring masking (eliminating Flask `hashlib.sha1` docstring false positives while keeping raw secrets and runtime calls caught); fixed `crypto-weak-hash` regex boundary so `hashlib.new("sha1")` and `createHash("sha1")` match; deduplicated Apigee XML `<Algorithm>` findings; scoped Kong `anonymous:` with paired `acl` plugins (`MEDIUM` when unpaired); allowed Darwin root-owned `/tmp`/`/var`/`/etc` ancestor symlinks on macOS.
+
+---
+
+## [2.25.0] — 2026-12-15
+
+See archived per-version notes in [`RELEASE_NOTES_v2.25.0.md`](RELEASE_NOTES_v2.25.0.md). Highlights:
+- Unified independent validation fixes (PRs #1–#5), enterprise-estate coverage + K8s/OpenShift embedded certs + Java keystores (PRs #7, #9), Alice & Bob cat-qubit design watch (PR #8), small-team adoption kit (`--baseline`, `--sarif-out`, `action.yml`, `.pre-commit-hooks.yaml`, PR #10), CI SHA pinning & Dependabot (PR #11), Wave B5.4 (105 templates incl. Option B dual strongSwan 5.9/6.0), and one-command `socrate-crypto quick-protect`.
+
+## [2.0.0] — 2026-12-09
+
+- Initial turnkey release: zero-unsafe Rust edge shield (`runux-crypto-fw`), 10-scenario leak-resilience gate, 43-profile algorithm matcher, pinned ECDSA-P384 signed threat-intel feed, bilingual Web GUI, and 5 constructive Lean 4.36.0 proofs (`0 sorry`).

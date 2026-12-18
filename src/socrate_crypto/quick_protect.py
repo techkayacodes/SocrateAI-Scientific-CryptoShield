@@ -68,13 +68,101 @@ def _safe_artifact_filename(rel_posix: str, suffix: str = "") -> str:
     return f"{stem}_{digest}{suffix}"
 
 
-def _audit_dir_certificates(target_dir: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Audit every PEM/DER/K8s-embedded certificate under `target_dir` (same rules as `audit-pki --dir`)."""
+def _resolve_git_changed_files(target_dir: Path, ref: str) -> List[str]:
+    """Return relative POSIX paths modified since `ref` plus untracked files (fails closed on invalid git ref)."""
     import subprocess
 
+    ref_s = str(ref).strip()
+    if not ref_s or ref_s.startswith("-"):
+        raise ValueError(f"Invalid git ref for --changed-since: {ref!r}")
+    verify = subprocess.run(
+        ["git", "-C", str(target_dir), "rev-parse", "--verify", f"{ref_s}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    if verify.returncode != 0:
+        raise ValueError(f"--changed-since ref {ref_s!r} is not a valid commit in {target_dir.name}: {verify.stderr.strip()}")
+    diff = subprocess.run(
+        ["git", "-C", str(target_dir), "diff", "--name-only", "--diff-filter=ACMRTUXB", ref_s, "--"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    untracked = subprocess.run(
+        ["git", "-C", str(target_dir), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    paths = {
+        line.strip().replace("\\", "/")
+        for line in (diff.stdout + "\n" + untracked.stdout).splitlines()
+        if line.strip()
+    }
+    return sorted(paths)
+
+
+def _build_drift_report(
+    new_findings: Sequence[Dict[str, Any]],
+    *,
+    target_name: str,
+    baseline_name: Optional[str],
+) -> Dict[str, Any]:
+    """Build a structured one-issue-per-newly-weak-endpoint drift report from new findings."""
+    from .baseline import finding_fingerprint
+
+    issues: List[Dict[str, Any]] = []
+    seen_fp: set = set()
+    for f in new_findings:
+        rule_id = str(f.get("rule_id", "unknown"))
+        loc = str(f.get("location", ""))
+        fp = finding_fingerprint(f)
+        dedup_key = (fp, loc)
+        if dedup_key in seen_fp:
+            continue
+        seen_fp.add(dedup_key)
+        sev = str(f.get("severity", "INFO")).upper()
+        issues.append(
+            {
+                "fingerprint": fp,
+                "title": f"[CryptoShield Drift] {sev}: {rule_id} at {loc or target_name}",
+                "rule_id": rule_id,
+                "severity": sev,
+                "location": loc,
+                "summary": str(f.get("summary", "")),
+                "remediation": str(f.get("remediation", "")),
+                "explain_command": f"socrate-crypto explain {rule_id}",
+            }
+        )
+    return {
+        "schema_version": "1.0.0",
+        "tool": "SocrateAI-CryptoShield-Drift",
+        "target_dir": target_name,
+        "baseline": baseline_name,
+        "new_drift_issues_count": len(issues),
+        "issues": issues,
+    }
+
+
+def _audit_dir_certificates(
+    target_dir: Path,
+    include_files: Optional[Sequence[str]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Audit every PEM/DER/K8s-embedded/keystore certificate under `target_dir` (same rules as `audit-pki --dir`)."""
+    import subprocess
+
+    include_set: Optional[set] = (
+        {Path(p).as_posix().lstrip("./") for p in include_files}
+        if include_files is not None
+        else None
+    )
     cert_audits: List[Dict[str, Any]] = []
     flat_findings: List[Dict[str, Any]] = []
     for rel_path, pem_text in _iter_certificate_sources(target_dir):
+        if include_set is not None:
+            base_file = rel_path.split("#", 1)[0].split(":", 1)[0]
+            if base_file not in include_set:
+                continue
         try:
             res = audit_pem_chain(pem_text, label=rel_path)
         except (ValueError, OSError, UnicodeDecodeError, subprocess.SubprocessError) as exc:
@@ -233,12 +321,17 @@ def run_quick_protect(
     baseline: Optional[Path] = None,
     write_baseline: Optional[Path] = None,
     sarif_out: Optional[Path] = None,
+    changed_since: Optional[str] = None,
+    cache_dir: Optional[Path] = None,
+    drift_out: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Execute the end-to-end OSS / Enterprise Quick-Protect pipeline (strictly read-only on `target_dir`).
 
     `baseline`: only findings absent from this baseline count toward `fail_on` (secret rules always count).
     `write_baseline`: record today's findings as the baseline. `sarif_out`: SARIF 2.1.0 for code scanning
-    (new findings only when a baseline is given). The three files are written after every read of `target_dir`."""
+    (new findings only when a baseline is given). `changed_since`: scan only files changed since a git ref
+    plus untracked files. `cache_dir`: deterministic per-file SHA-256 cache outside `target_dir`.
+    `drift_out`: write one deduplicated drift issue payload per newly introduced finding."""
     prof = str(profile).strip().lower()
     if prof not in ALLOWED_PROFILES:
         raise ValueError(f"Unsupported profile {profile!r}; expected one of {ALLOWED_PROFILES}")
@@ -260,6 +353,15 @@ def run_quick_protect(
             raise ValueError(
                 "out_dir must be outside target_dir (e.g. ../cryptoshield-out) so target_dir stays strictly read-only and generated bundles are never re-scanned"
             )
+    if cache_dir is not None:
+        reject_symlink_components(cache_dir)
+        resolved_cache = cache_dir.resolve()
+        if resolved_cache == resolved_target or resolved_cache.is_relative_to(resolved_target):
+            raise ValueError("cache_dir must be outside target_dir so target_dir stays strictly read-only")
+
+    changed_files: Optional[List[str]] = None
+    if changed_since is not None:
+        changed_files = _resolve_git_changed_files(target_dir, changed_since)
 
     # 1. Environment preflight (read-only, no port binds so CI/local runs never collide)
     doctor_summary: Optional[Dict[str, Any]] = None
@@ -295,13 +397,21 @@ def run_quick_protect(
                 "error": sanitize_doctor_text(str(exc)),
             }
 
-    # 3. Config + secret + BN254 + custody + certificate chain audit (BEFORE writing out_dir!)
-    cfg_audit = audit_config_directory(target_dir)
-    cert_audits, cert_findings = _audit_dir_certificates(target_dir)
-    plan = generate_industry_remediation_plan(target_dir, ike_version_hint=ike_version_hint)
+    # 3. Config + secret + BN254 + custody + certificate chain audit (single pass reused by planner & CBOM!)
+    cfg_audit = audit_config_directory(target_dir, include_files=changed_files, cache_dir=cache_dir)
+    cert_audits, cert_findings = _audit_dir_certificates(target_dir, include_files=changed_files)
+    plan = generate_industry_remediation_plan(
+        target_dir,
+        ike_version_hint=ike_version_hint,
+        precomputed_cfg_audit=cfg_audit,
+    )
 
     # 4. CycloneDX 1.6 CBOM + Plan B compliance/HNDL mapping
-    cbom_doc = build_cyclonedx_cbom(target_dir=target_dir)
+    cbom_doc = build_cyclonedx_cbom(
+        target_dir=target_dir,
+        precomputed_cfg_audit=cfg_audit,
+        include_files=changed_files,
+    )
     cbom_match = match_cbom_to_plan_b(cbom_doc)
     cbom_summary = {
         "spec_version": cbom_doc.get("specVersion", "1.6"),
@@ -410,7 +520,12 @@ def run_quick_protect(
         "exported_bundle": None,
     }
 
-    # 5a. Baseline and SARIF files (AFTER all target_dir reads, like the bundle below)
+    if changed_since is not None and changed_files is not None:
+        body["changed_since"] = {"ref": str(changed_since), "files_considered": len(changed_files)}
+    if cache_dir is not None and "cache_stats" in cfg_audit:
+        body["cache_stats"] = cfg_audit["cache_stats"]
+
+    # 5a. Baseline, SARIF, and Drift files (AFTER all target_dir reads, like the bundle below)
     if write_baseline is not None:
         atomic_write_text(Path(write_baseline), json.dumps(
             build_baseline(all_findings, aggregates={"bn254_extra": bn_extra}), indent=2) + "\n")
@@ -423,6 +538,17 @@ def run_quick_protect(
         atomic_write_text(Path(sarif_out), json.dumps(sarif_doc, indent=2) + "\n")
         body["sarif_written"] = {"file": Path(sarif_out).name, "results": len(ranked[:MAX_EXPORT_FINDINGS]),
                                  "truncated": len(ranked) > MAX_EXPORT_FINDINGS}
+    if drift_out is not None:
+        drift_doc = _build_drift_report(
+            new_findings,
+            target_name=target_dir.name or ".",
+            baseline_name=Path(baseline).name if baseline is not None else None,
+        )
+        atomic_write_text(Path(drift_out), json.dumps(drift_doc, indent=2) + "\n")
+        body["drift_written"] = {
+            "file": Path(drift_out).name,
+            "new_drift_issues": drift_doc["new_drift_issues_count"],
+        }
 
     # 5. Optional self-contained protection bundle export (AFTER all target_dir reads!)
     if out_dir is not None:
