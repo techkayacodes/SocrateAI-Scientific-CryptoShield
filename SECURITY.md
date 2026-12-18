@@ -17,9 +17,11 @@ We actively invite security researchers and enterprise security teams to challen
 
 ## 2. Honest Threat Model & Architectural Boundaries
 
-CryptoShield `v2.0.0` provides a **hardened first-level cryptographic shield deployable in 2–3 minutes**, NOT a magical silver bullet. Every operator should understand both what it enforces and where defense-in-depth is mandatory:
+> **One-page summary:** See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for what CryptoShield detects, what is explicitly out of scope, offline fail-closed guarantees, and how the signed threat-intelligence feed is trusted.
 
-| Security Layer | Enforced by CryptoShield `v2.0.0` | Honest Architectural Boundary (Defense-in-Depth Required) |
+CryptoShield provides a **hardened first-level cryptographic shield deployable in 2–3 minutes**, NOT a magical silver bullet. Every operator should understand both what it enforces and where defense-in-depth is mandatory:
+
+| Security Layer | Enforced by CryptoShield | Honest Architectural Boundary (Defense-in-Depth Required) |
 | :--- | :--- | :--- |
 | **L4/L5 Wire Policy (`runux-crypto-fw`)** | Default-ON RFC 10024 Hybrid PQC TLS 1.3, bounded multi-record `0x16` reassembly, `QUIC`/`ECH`/`0-RTT` drops, IKEv2 `ECP-384` + mandatory RFC 8784 `USE_PPK` | Zero TLS termination & zero private keys held at the edge; does **not** inspect encrypted L7 payloads (SQLi/SSRF/DLP require an L7 WAF/IAM/DLP) |
 | **Classical `P-384` Interim Opt-Out** | Explicit `--allow-classical-p384-interim` flag emitting an auditable HNDL warning | Classical `P-384` addresses weak-curve downgrades only. It is **not** a mitigation against a structural ECDLP advance and not against quantum Harvest-Now-Decrypt-Later: migrate origins to hybrid ML-KEM (plus RFC 8784 PPK / WireGuard PSK), use RSA-3072/4096 as the interim WebPKI hedge and ML-DSA / SLH-DSA / LMS for authentication |
@@ -33,10 +35,10 @@ CryptoShield `v2.0.0` provides a **hardened first-level cryptographic shield dep
 
 | Version | Security Support Status |
 | :--- | :--- |
-| **`v2.25.0`** (planned) | Release series addressing the December 2026 independent validation |
-| **`v2.0.x`** | **Active** — security patches and signed Threat-Intel Feed updates |
-| `v1.6.0-leak-shield` | Superseded by `v2.0.0` (upgrade recommended for hardened Docker QUIC/core-dump defaults & cloud quickstart) |
-| `< v1.6.0` | Upgrade to `v2.0.0` |
+| **`v2.25.x`** (`v2.25.1`+) | **Active** — current release series (see [`CHANGELOG.md`](CHANGELOG.md) & [`ROADMAP.md`](ROADMAP.md)) |
+| **`v2.0.x`** | Maintenance — security patches and signed Threat-Intel Feed updates |
+| `v1.6.0-leak-shield` | Superseded — upgrade to `v2.25.x` |
+| `< v1.6.0` | Unsupported — upgrade to `v2.25.x` |
 
 ---
 

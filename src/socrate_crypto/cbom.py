@@ -577,6 +577,9 @@ def build_cyclonedx_cbom(
     target_dir: Optional[Path] = None,
     pem_path: Optional[Path] = None,
     tool_version: Optional[str] = None,
+    *,
+    precomputed_cfg_audit: Optional[Dict[str, Any]] = None,
+    include_files: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Generate a CycloneDX 1.6 CBOM JSON payload from config and/or PEM scans.
 
@@ -585,12 +588,21 @@ def build_cyclonedx_cbom(
     """
     components: List[Dict[str, Any]] = []
     seen_refs: set = set()
+    include_set: Optional[set] = (
+        {Path(p).as_posix().lstrip("./") for p in include_files}
+        if include_files is not None
+        else None
+    )
 
     if pem_path is not None:
         _append_certificate_components(components, seen_refs, pem_path)
 
     if target_dir is not None:
         for rel_path, pem_text in _iter_certificate_sources(target_dir):
+            if include_set is not None:
+                base_file = rel_path.split("#", 1)[0].split(":", 1)[0]
+                if base_file not in include_set:
+                    continue
             prefix = f"f{hashlib.sha256(rel_path.encode('utf-8')).hexdigest()[:8]}-"
             try:
                 _append_certificate_components(components, seen_refs, pem_text, ref_prefix=prefix, location=rel_path)
@@ -598,7 +610,11 @@ def build_cyclonedx_cbom(
                 continue
 
     if target_dir is not None:
-        cfg_res = audit_config_directory(target_dir)
+        cfg_res = (
+            precomputed_cfg_audit
+            if precomputed_cfg_audit is not None
+            else audit_config_directory(target_dir, include_files=include_files)
+        )
         for idx, finding in enumerate(cfg_res["findings"]):
             rule_id = finding["rule_id"]
             token = finding.get("matched_token") or rule_id

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .enterprise_estate_rules import ENTERPRISE_RULE_WORKSTREAMS
+from .estate_mesh_db_rules import MESH_DB_KMS_RULE_WORKSTREAMS, MESH_DB_KMS_STANDARD_FALLBACK
 from .bn254_migration import audit_bn254_directory
 from .secp256k1_custody import audit_secp256k1_custody_file, audit_secp256k1_custody_manifest
 from .standard_matcher import (
@@ -7736,6 +7737,7 @@ _RULE_TO_WORKSTREAM: Dict[str, Tuple[str, str, str]] = {
     "custody-kms-signer-eip712-weak": ("B5", "P0", "Enforce Cloud KMS HSM P-384 non-exportable keys (`cloud_kms_signing_key_policy.tf`), Bitcoin Miniscript wsh() CSV timelock vaults (`btc_miniscript_vault_policy.yaml`), Web3Signer mTLS + EIP-3076 slashing protection (`eth_web3signer_validator_policy.yaml`), and EIP-712/Permit2 guardrails (`eip712_permit2_signing_policy.json`)"),
     # B6 [P1] CBOM / OPA / K8s Fleet Governance (mapped into B4 supply-chain/governance bucket)
     **ENTERPRISE_RULE_WORKSTREAMS,
+    **MESH_DB_KMS_RULE_WORKSTREAMS,
     "governance-cbom-policy-weak": ("B4", "P1", "Enforce fail-closed CBOM governance (max_forbidden=0, max_deprecated_deadline=0, allow_unknown=false), OPA default allow := false (`opa_cbom_pqc_gate.rego`), and K8s Restricted PSS (`k8s_cronjob_cbom_fleet_audit.yaml`)"),
     "governance-admission-otel-weak": ("B4", "P0", "Enforce K8s ValidatingAdmissionPolicy `failurePolicy: Fail` & `Deny` (`k8s_validating_admission_cbom_cel.yaml`), OTel Collector TLS 1.3 mTLS (`otel_collector_cryptoshield_pipeline.yaml`), signed in-toto v1 ES384/ML-DSA-87 attestations (`in_toto_cbom_attestation_policy.json`), and strict compliance waivers (`compliance_control_matrix_cnsa2_dora_pci4.yaml`)"),
 }
@@ -10027,6 +10029,7 @@ _RULE_TO_STANDARD_FALLBACK: Dict[str, str] = {
     "enterprise-cleartext-channel": "tlsv1.2",
     "ibm-mq-tls-weak": "tlsv1.2",
     "api-gateway-jwt-mtls-weak": "hs256",
+    **MESH_DB_KMS_STANDARD_FALLBACK,
     "crypto-forbidden-symmetric-cipher": "aes-256-ecb",
     "ecc-p256-standalone": "p-256",
     "ecc-binary-or-legacy-curve": "p-192",
@@ -10179,6 +10182,7 @@ def generate_industry_remediation_plan(
     target_dir: Path,
     custody_manifest: Optional[Path] = None,
     ike_version_hint: Optional[str] = None,
+    precomputed_cfg_audit: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Scan any repository and produce a prioritized Plan B (B1–B5) remediation plan + safe dry-run diffs.
 
@@ -10193,7 +10197,7 @@ def generate_industry_remediation_plan(
         detected_version=detected_swan,
     )
 
-    cfg_rep = audit_config_directory(target_dir)
+    cfg_rep = precomputed_cfg_audit if precomputed_cfg_audit is not None else audit_config_directory(target_dir)
     bn_rep = audit_bn254_directory(target_dir)
 
     workstream_hits: Dict[str, Dict[str, Any]] = {
