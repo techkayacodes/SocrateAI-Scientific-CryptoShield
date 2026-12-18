@@ -9,6 +9,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Modular `socrate_crypto.rules` Package (Monolith Split Wave 1):** Extracted X.509 certificate & live TLS auditing (`rules/pki_x509.py`) and binary/ASN.1/PKCS#12/BIP-39 secret inspection (`rules/binary_secrets.py`) out of `tls_pki_auditor.py` (`-861` lines) with 100% backward-compatible re-exports and SHA-256 cache fingerprinting across the split modules.
+- **Weekly OSS Precision & Speed Benchmark (`precision_benchmark.py`, `scripts/oss_precision_benchmark.py`, `.github/workflows/oss-precision-benchmark.yml`):** Curated 25-repository OSS benchmark corpus + offline labeled ground-truth precision/recall gate (`>= 98%` precision, `0` FPs).
+
+### Fixed
+- **JS/TS JSDoc Comment False Positives:** Enabled multiline `/* ... */` / `/** ... */` comment stripping on `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` files before active code rules while keeping runtime string literals and fail-closed `sec-*` secret checks intact.
+
+---
+
 ## [2.25.1] — 2026-12-16
 
 > **Baseline Regeneration Notice:** PR #13 changes certificate finding locations from `inline.pem[cert#N:...]` to the real source path (`pki/legacy.crt[cert#0:...]`, `k8s/tls.yaml:7#tls.crt[cert#0:...]`, `ks/store.p12#keystore[cert#0:...]`). Baselines written with `v2.25.0` that contain certificate findings will report those certificate findings as *new* once after upgrading. Regenerate your baseline with:

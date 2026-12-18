@@ -98,11 +98,13 @@ def scan_mesh_db_kms_estate(
     active_lines: Sequence[Tuple[int, str]],
     add: Callable[..., None],
     already_flagged_db_lines: Optional[Sequence[int]] = None,
+    already_flagged_mesh_lines: Optional[Sequence[int]] = None,
 ) -> None:
     """Scan a single file's comment-stripped active lines for Service-Mesh mTLS, DB TLS, and KMS/Pulumi policies."""
     if not active_lines:
         return
     skip_db_lines = set(already_flagged_db_lines or ())
+    skip_mesh_lines = set(already_flagged_mesh_lines or ())
 
     def emit(rule_id: str, severity: str, standard: str, lineno: int, summary: str, token: str) -> None:
         add(
@@ -177,7 +179,7 @@ def scan_mesh_db_kms_estate(
                 current_kind = km.group(1)
                 in_istio_tls_block = False
                 istio_tls_ind = -1
-            if current_kind == "PeerAuthentication":
+            if current_kind == "PeerAuthentication" and lineno not in skip_mesh_lines:
                 mm = _ISTIO_MTLS_MODE_RE.match(act)
                 if mm:
                     mode_u = mm.group(1).upper()
@@ -194,7 +196,7 @@ def scan_mesh_db_kms_estate(
                 if re.match(r"^\s*tls\s*:\s*$", act):
                     in_istio_tls_block = True
                     istio_tls_ind = ind
-                elif in_istio_tls_block and _ISTIO_TLS_DISABLE_RE.match(act):
+                elif in_istio_tls_block and lineno not in skip_mesh_lines and _ISTIO_TLS_DISABLE_RE.match(act):
                     emit(
                         "service-mesh-mtls-weak",
                         "CRITICAL",
@@ -204,7 +206,7 @@ def scan_mesh_db_kms_estate(
                         "istio-destrule-tls-disable",
                     )
 
-            if is_linkerd_yaml:
+            if is_linkerd_yaml and lineno not in skip_mesh_lines:
                 if _LINKERD_UNAUTH_POLICY_RE.search(act):
                     emit(
                         "service-mesh-mtls-weak",
