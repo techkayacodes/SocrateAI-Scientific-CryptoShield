@@ -96,6 +96,27 @@ def resolve_lean_binary() -> Optional[str]:
     return None
 
 
+# elan (the Lean toolchain manager) prints these two notices on stderr whenever the toolchain
+# comes from `elan override set`, e.g. on a checkout pinned that way. They are not Lean output.
+_ELAN_OVERRIDE_NOTICE_RE = re.compile(r"^note: (using toolchain '[^']+' from override set on |to remove: elan override unset )")
+
+
+def lean_env() -> Dict[str, str]:
+    """Environment for Lean subprocesses: suppress elan's override notice (elan >= 4.1)."""
+    env = dict(os.environ)
+    env["ELAN_NO_OVERRIDE_NOTICE"] = "1"
+    return env
+
+
+def unexpected_lean_stderr(stderr: str) -> list:
+    """Stderr lines that are neither elan `info:` lines nor elan's override notice."""
+    return [
+        ln
+        for ln in stderr.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("info:") and not _ELAN_OVERRIDE_NOTICE_RE.match(ln.strip())
+    ]
+
+
 def require_pinned_lean(test: unittest.TestCase) -> str:
     """Resolve and warm the pinned `./lean-toolchain` binary, matching `test_socrate_crypto.require_lean`."""
     strict = STRICT_TOOLCHAINS or (os.environ.get("CRYPTOSHIELD_REQUIRE_TOOLCHAINS", "") == "1")
@@ -224,11 +245,24 @@ class TestCatQubitCryptanalysisLean(unittest.TestCase):
         for req in REQUIRED_THEOREMS:
             self.assertIn(req, doc_text, f"Theorem {req} missing from docs/LEAN4_CAT_QUBIT_CRYPTANALYSIS.md")
 
+    def test_elan_override_notice_is_not_lean_stderr(self) -> None:
+        notice = (
+            "note: using toolchain 'leanprover/lean4:v4.36.0' from override set on '/work/repo'\n"
+            "note: to remove: elan override unset --path '/work/repo' | to suppress: ELAN_NO_OVERRIDE_NOTICE=1\n"
+        )
+        self.assertEqual(unexpected_lean_stderr(notice + "info: downloading component 'lean'\n"), [])
+        # Anything else on stderr still fails the compilation check.
+        self.assertEqual(
+            unexpected_lean_stderr(notice + "note: something else\nerror: unknown package\n"),
+            ["note: something else", "error: unknown package"],
+        )
+
     def test_lean_kernel_compilation_and_strict_constructive_axioms(self) -> None:
         lean_bin = require_pinned_lean(self)
         proc = subprocess.run(
             [lean_bin, str(LEAN_FILE)],
             cwd=ROOT,
+            env=lean_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -240,9 +274,7 @@ class TestCatQubitCryptanalysisLean(unittest.TestCase):
             0,
             f"Lean compilation failed (rc={proc.returncode}):\n{combined}",
         )
-        non_info_stderr = [
-            ln for ln in proc.stderr.splitlines() if ln.strip() and not ln.lstrip().startswith("info:")
-        ]
+        non_info_stderr = unexpected_lean_stderr(proc.stderr)
         self.assertEqual(non_info_stderr, [], f"Unexpected Lean stderr:\n{proc.stderr}")
         self.assertNotIn("warning:", combined)
         self.assertNotIn("error:", combined)
